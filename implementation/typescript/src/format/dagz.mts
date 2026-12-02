@@ -7,15 +7,11 @@
 // The DAG is written as a preorder walk from the root. Each child is △, a node
 // written earlier (by the position it was written at), or a new node, whose
 // children follow. Every choice is made one bit at a time and arithmetic coded
-// under a prediction that mixes adaptive contexts.
-//
-// Some contexts read the walk: the side of its parent a child is on, how far
-// down a chain of left children it is, the head and argument count of the
-// applications it is an argument of, the last few sides and choices. The others
-// read data: a fork △ x y is a list cell, so a child has a position in a list,
-// and a list that is an element of a list has a position too. A child at index
-// k of row j is predicted from what was written at nearby indices of the rows
-// before it, which is what makes a table, an image or any list of lists cheap.
+// under a prediction that mixes adaptive contexts, all of which read the walk:
+// the side of its parent a child is on, how far down a chain of left children
+// it is, the head and argument count of the applications it is an argument of,
+// the last few sides and choices. None of them knows about lists or any other
+// data encoding: data is cheap when the tree that produces it is small.
 // A header sets the model's parameters, so an encoder can fit them to the file.
 // Everything is integer arithmetic, so encoder and decoder agree bit for bit on
 // any platform.
@@ -59,26 +55,18 @@ const fin = (h: number) => { h ^= h >>> 13; h = Math.imul(h, 0x85EBCA6B); return
 
 // ─── The model ────────────────────────────────────────────────────────────
 // What a child turned out to be, as the contexts see it.
-const UNKNOWN = 0, LEAF = 1, NEW = 2, REF = 3;
-// Where a child sits: anywhere else (X), the head of a list cell (H), the rest of a list from some index on (T).
-const X = 0, H = 1, T = 2;
-const KINDS = 3, TAGS = 32, SETS = TAGS * KINDS;
-const BASE = 6;      // contexts that read the walk
+const LEAF = 1, NEW = 2, REF = 3;
+const SETS = 32;     // weight sets: one per decision kind ("△?", "written earlier?", position bit k ≤ 29)
+const CONTEXTS = 6;
+const INPUTS = 2 * CONTEXTS + 1;
 const TABLE_BITS = 24;
 const RATE = Array.from({ length: 256 }, (_, n) => Math.floor(131072 / (2 * n + 3)));
-// The sixteen nearest known neighbours (index offset, row offset), nearest first. They select
-// weights: all sixteen for "△?" at a list head, the first twelve for the final adjustment, the
-// first four for the second mixer.
-const NX = [-1, 0, -1, 1, -2, 0, -2, 2, -1, 1, -3, 0, -2, 2, 3, -3];
-const NY = [0, -1, -1, -1, 0, -2, -1, -1, -2, -2, 0, -3, -2, -2, -1, -1];
 
 /**
  * The model's parameters, which a file carries in its header. Values that
  * scale are stored as codes k, standing for 2^(k/8).
  */
 export type Params = {
-  /** Grid contexts: each reads the rows from ry above down to this one, rx either side (in this row, only before). */
-  shapes: [number, number][],
   fast: number,        // a context's fast state lives in [-fast, fast] and moves 1/2, 1/4, then 1/4 of the way
   weight: number,      // initial weight of a fast state, 16.16
   slowWeight: number,  // ... and of a slow one
@@ -97,7 +85,6 @@ const CODED = ['fast', 'weight', 'slowWeight', 'slowScale', 'slowLimit', 'rate',
 
 /** The parameters a file without its own uses. */
 const DEFAULTS: Params = {
-  shapes: [[1, 1], [2, 2], [3, 3], [4, 4], [6, 6], [8, 1], [1, 8], [16, 0], [0, 16], [2, 4], [4, 2]],
   fast: 56, weight: 120, slowWeight: 104, slowScale: 40, slowLimit: 64, rate: 136, decay: 48, minRate: 120,
   learn: 11, apmRate: 6, apmWeight: 2,
 };
@@ -110,10 +97,7 @@ function header(code: (bit: number, p: number) => number, given?: Params): Param
     return r;
   };
   if (!put(given ? 1 : 0, 1)) return DEFAULTS;
-  const shapes: [number, number][] = [];
-  const n = put(given ? given.shapes.length : 0, 5);
-  for (let i = 0; i < n; i++) shapes.push([put(given ? given.shapes[i][0] : 0, 5), put(given ? given.shapes[i][1] : 0, 5)]);
-  const p = { shapes } as Params;
+  const p = {} as Params;
   for (const k of CODED) p[k] = put(given ? given[k] : 0, 8);
   p.learn = put(given ? given.learn : 0, 4);
   p.apmRate = put(given ? given.apmRate : 0, 4);
@@ -121,13 +105,9 @@ function header(code: (bit: number, p: number) => number, given?: Params): Param
   return p;
 }
 
-type Slot = { side: number, spine: number, path: number, plen: number, h0: number, h1: number, list: number, index: number, kind: number };
+type Slot = { side: number, spine: number, path: number, plen: number, h0: number, h1: number };
 
 class Model {
-  private readonly shapes: [number, number][];
-  private readonly contexts: number;
-  private readonly inputs: number;
-  private readonly reach: number;
   private readonly fastMax: number;
   private readonly w0: number;
   private readonly w0slow: number;
@@ -146,36 +126,18 @@ class Model {
   private fastN = new Uint8Array(1 << TABLE_BITS);
   private slow = new Uint16Array(1 << TABLE_BITS);
   private slowN = new Uint8Array(1 << TABLE_BITS);
-  private w1: Int32Array;
-  private w1Set = new Uint8Array(SETS + 65536);
-  private w1Uses = new Uint16Array(SETS + 65536);
-  private w2: Int32Array;
-  private w2Set = new Uint8Array(SETS * 16);
-  private apm = new Uint16Array(SETS * 4096 * 25);
-  private apmSet = new Uint8Array(SETS * 4096);
-
-  // Lists: each has a parent list, the index it sits at there and its kind;
-  // `outcome` holds what was written at each index (per kind), `nested` the
-  // lists that are elements at each index (per kind).
-  private parent: number[] = [-1];
-  private at: number[] = [0];
-  private atKind: number[] = [0];
-  private outcome: number[][][] = [[[], [], []]];
-  private nested: number[][][] = [[[], [], []]];
+  private w1 = new Int32Array(SETS * INPUTS);
+  private w1Set = new Uint8Array(SETS);
+  private w1Uses = new Uint16Array(SETS);
+  private w2 = new Int32Array(SETS * INPUTS);
+  private w2Set = new Uint8Array(SETS);
+  private apm = new Uint16Array(SETS * 25);
+  private apmSet = new Uint8Array(SETS);
   private history = new Int32Array(8);
   private count = 0;
-
-  // Per slot.
-  private ctx: Uint32Array;
-  private pattern = 0;
-  private grid = false;
-  private kind = 0;
+  private ctx = new Uint32Array(CONTEXTS);
 
   constructor(p: Params) {
-    this.shapes = p.shapes;
-    this.contexts = BASE + p.shapes.length;
-    this.inputs = 2 * this.contexts + 1;
-    this.reach = Math.max(3, ...p.shapes.map(([, ry]) => ry));
     this.fastMax = value(p.fast);
     this.w0 = value(p.weight);
     this.w0slow = value(p.slowWeight);
@@ -187,25 +149,9 @@ class Model {
     this.learnShift = p.learn;
     this.apmRate = p.apmRate;
     this.apmWeight = p.apmWeight;
-    this.ctx = new Uint32Array(this.contexts);
-    this.w1 = new Int32Array((SETS + 65536) * this.inputs);
-    this.w2 = new Int32Array(SETS * 16 * this.inputs);
   }
 
-  intern(list: number, kind: number, i: number): number {
-    const existing = this.nested[list][kind][i];
-    if (existing !== undefined) return existing;
-    const id = this.parent.length;
-    this.parent.push(list); this.at.push(i); this.atKind.push(kind);
-    this.outcome.push([[], [], []]); this.nested.push([[], [], []]);
-    this.nested[list][kind][i] = id;
-    return id;
-  }
-  private seen(list: number, kind: number, i: number): number {
-    return list < 0 || i < 0 ? UNKNOWN : this.outcome[list][kind][i] ?? UNKNOWN;
-  }
-  record(s: Slot, o: number): void {
-    if (s.kind !== X) this.outcome[s.list][s.kind][s.index] = o;
+  record(o: number): void {
     this.history[this.count++ & 7] = o;
   }
 
@@ -213,37 +159,20 @@ class Model {
     let hh = 0;
     for (let i = 0; i < 8; i++) hh = mix(hh, this.history[(this.count - 1 - i) & 7] + 1);
     const c = this.ctx;
-    c[0] = mix(mix(1, s.side), s.kind);
-    c[1] = mix(mix(mix(mix(2, s.side), s.spine), s.h0), s.kind);
-    c[2] = mix(mix(mix(3, s.path), s.plen), s.kind);
-    c[3] = mix(mix(4, hh), s.kind);
-    c[4] = mix(mix(mix(5, s.side), s.spine), s.kind);
-    c[5] = mix(mix(mix(mix(mix(6, s.side), s.spine), s.h0), s.h1), s.kind);
-    this.pattern = 0;
-    this.grid = s.kind !== X && this.parent[s.list] >= 0;
-    if (this.grid) {
-      const p = this.parent[s.list], j = this.at[s.list], pk = this.atKind[s.list];
-      const rows: number[] = [s.list];
-      for (let dy = 1; dy <= this.reach; dy++) rows.push(j - dy < 0 ? -1 : this.nested[p][pk][j - dy] ?? -1);
-      for (let q = 0; q < 16; q++) if (this.seen(rows[-NY[q]], s.kind, s.index + NX[q]) === NEW) this.pattern |= 1 << q;
-      this.shapes.forEach(([rx, ry], i) => {
-        let h = mix(100 + i, s.kind);
-        for (let dy = -ry; dy <= 0; dy++)
-          for (let dx = -rx; dx <= rx; dx++)
-            if (dy < 0 || dx < 0) h = mix(h, this.seen(rows[-dy], s.kind, s.index + dx));
-        c[BASE + i] = h;
-      });
-    } else this.shapes.forEach((_, i) => c[BASE + i] = mix(200 + i, s.kind));
-    this.kind = s.kind;
+    c[0] = mix(1, s.side);
+    c[1] = mix(mix(mix(2, s.side), s.spine), s.h0);
+    c[2] = mix(mix(3, s.path), s.plen);
+    c[3] = mix(4, hh);
+    c[4] = mix(mix(5, s.side), s.spine);
+    c[5] = mix(mix(mix(mix(6, s.side), s.spine), s.h0), s.h1);
   }
 
   /** Codes one decision: tag 0 asks "△?", 1 "written earlier?", 2 bit k of a position whose higher bits are v. */
   decide(code: (bit: number, p: number) => number, tag: number, k: number, v: number, bit: number): number {
     const ti = tag < 2 ? tag : 2 + Math.min(k, 29);
     const tc = tag < 2 ? tag + 1 : mix(mix(3, k), v);
-    const base = ti * KINDS + this.kind;
     const slots: number[] = [], x: number[] = [];
-    for (let i = 0; i < this.contexts; i++) {
+    for (let i = 0; i < CONTEXTS; i++) {
       const h = fin(mix(mix(this.ctx[i], tc), i)), ix = h & ((1 << TABLE_BITS) - 1), ck = h >>> 24;
       if (this.check[ix] !== ck) {
         this.check[ix] = ck; this.fast[ix] = 0; this.fastN[ix] = 0; this.slow[ix] = 32768; this.slowN[ix] = 0;
@@ -252,24 +181,21 @@ class Model {
       x.push(this.fast[ix], this.slowN[ix] ? (STRETCH[this.slow[ix]] * this.slowScale) >> 8 : 0);
     }
     x.push(256);
-    const set1 = this.grid && tag === 0 && this.kind === H ? SETS + this.pattern : base;
-    const set2 = base * 16 + (this.grid ? this.pattern & 15 : 0);
-    const seta = base * 4096 + (this.grid ? this.pattern & 4095 : 0);
-    const d1 = this.mix(this.w1, this.w1Set, set1, x), d2 = this.mix(this.w2, this.w2Set, set2, x);
+    const d1 = this.mix(this.w1, this.w1Set, ti, x), d2 = this.mix(this.w2, this.w2Set, ti, x);
     const dm = (d1 + d2) >> 1, pm = squash(dm);
-    const a = seta * 25;
-    if (!this.apmSet[seta]) { this.apmSet[seta] = 1; for (let j = 0; j < 25; j++) this.apm[a + j] = squash(j * 256 - 3072); }
+    const a = ti * 25;
+    if (!this.apmSet[ti]) { this.apmSet[ti] = 1; for (let j = 0; j < 25; j++) this.apm[a + j] = squash(j * 256 - 3072); }
     const pos = dm + 3072, ai = a + (pos >> 8), wf = pos & 255;
     const pa = (this.apm[ai] * (256 - wf) + this.apm[ai + 1] * wf) >> 8;
     let p = (pm * (4 - this.apmWeight) + pa * this.apmWeight) >> 2;
     p = p < 1 ? 1 : p > 65535 ? 65535 : p;
 
     const r = code(bit, p);
-    const uses = this.w1Uses[set1];
-    if (uses < 65535) this.w1Uses[set1]++;
+    const uses = this.w1Uses[ti];
+    if (uses < 65535) this.w1Uses[ti]++;
     const rate = Math.max(Math.floor(this.rate * this.decay / (this.decay + uses)), this.minRate);
-    this.learn(this.w1, set1, x, (r << 16) - squash(d1), rate);
-    this.learn(this.w2, set2, x, (r << 16) - squash(d2), 65536);
+    this.learn(this.w1, ti, x, (r << 16) - squash(d1), rate);
+    this.learn(this.w2, ti, x, (r << 16) - squash(d2), 65536);
     this.apm[ai] += (((r << 16) - this.apm[ai]) * (256 - wf)) >> (8 + this.apmRate);
     this.apm[ai + 1] += (((r << 16) - this.apm[ai + 1]) * wf) >> (8 + this.apmRate);
     for (const ix of slots) {
@@ -282,18 +208,18 @@ class Model {
   }
 
   private mix(w: Int32Array, initialized: Uint8Array, set: number, x: number[]): number {
-    const o = set * this.inputs;
+    const o = set * INPUTS;
     if (!initialized[set]) {
       initialized[set] = 1;
-      for (let i = 0; i < this.inputs; i++) w[o + i] = i === this.inputs - 1 ? 0 : i & 1 ? this.w0slow : this.w0;
+      for (let i = 0; i < INPUTS; i++) w[o + i] = i === INPUTS - 1 ? 0 : i & 1 ? this.w0slow : this.w0;
     }
     let dot = 0;
-    for (let i = 0; i < this.inputs; i++) dot += w[o + i] * x[i];
+    for (let i = 0; i < INPUTS; i++) dot += w[o + i] * x[i];
     return clamp(Math.floor(dot / 65536));
   }
   private learn(w: Int32Array, set: number, x: number[], err: number, rate: number): void {
-    const o = set * this.inputs, round = 2 ** (this.learnShift - 1), scale = 2 ** this.learnShift;
-    for (let i = 0; i < this.inputs; i++) w[o + i] += Math.floor((Math.trunc(x[i] * err * rate / 65536) + round) / scale);
+    const o = set * INPUTS, round = 2 ** (this.learnShift - 1), scale = 2 ** this.learnShift;
+    for (let i = 0; i < INPUTS; i++) w[o + i] += Math.floor((Math.trunc(x[i] * err * rate / 65536) + round) / scale);
   }
 }
 
@@ -358,8 +284,8 @@ class Decoder {
 // One walk serves both directions: encoding, `known` holds the DAG and each
 // decision is taken from it; decoding, it is null and the decisions come back
 // from the coder. Either way the DAG is rebuilt from the decisions, so the two
-// directions cannot drift apart. The walk keeps its own stack, as a list nests
-// as deep as it is long.
+// directions cannot drift apart. The walk keeps its own stack, as a chain of
+// right children (a list, for one) is as deep as it is long.
 
 type Code = (bit: number, p: number) => number;
 
@@ -371,21 +297,14 @@ function walk(code: Code, known: Dag | null, params?: Params): Dag {
   const token: number[] = [0], args: number[] = [0];
   const written = new Map<number, number>(); // encoding: known node → index written as
 
-  const head = (s: Slot): Slot => s.kind === T
-    ? { ...s, list: s.list, index: s.index, kind: H }
-    : { ...s, list: model.intern(s.list, s.kind, s.index), index: 0, kind: H };
-  const tail = (s: Slot): Slot => s.kind === T
-    ? { ...s, list: s.list, index: s.index + 1, kind: T }
-    : { ...s, list: model.intern(s.list, s.kind, s.index), index: 1, kind: T };
-
-  // A frame is a child being written: its node, its slot, the slot of the fork
-  // it may be the left half of, and once its left child is done, that child.
-  type Frame = { x: number | null, s: Slot, fork: Slot | null, left: number };
+  // A frame is a child being written: its node, its slot, and once its left
+  // child is done, that child.
+  type Frame = { x: number | null, s: Slot, left: number };
   const stack: Frame[] = [];
   let result = 0;
-  const start = (x: number | null, s: Slot, fork: Slot | null): void => {
+  const start = (x: number | null, s: Slot): void => {
     model.enter(s);
-    if (model.decide(code, 0, 0, 0, x === 0 ? 1 : 0)) { model.record(s, LEAF); result = 0; return; }
+    if (model.decide(code, 0, 0, 0, x === 0 ? 1 : 0)) { model.record(LEAF); result = 0; return; }
     const n = nodes.length - 1;
     if (model.decide(code, 1, 0, 0, x !== null && written.has(x) ? 1 : 0)) {
       const i = x === null ? 0 : written.get(x)! - 1;
@@ -393,28 +312,27 @@ function walk(code: Code, known: Dag | null, params?: Params): Dag {
       let v = 0;
       for (let k = width - 1; k >= 0; k--) v = v * 2 + model.decide(code, 2, k, v, (i >> k) & 1);
       if (v >= n) raise('dagz: reference to a node not yet written');
-      model.record(s, REF);
+      model.record(REF);
       token[v + 1] = v + 1; args[v + 1] = 0;
       result = v + 1;
       return;
     }
-    model.record(s, NEW);
-    stack.push({ x, s, fork, left: -1 });
+    model.record(NEW);
+    stack.push({ x, s, left: -1 });
     const l = x === null ? null : known!.nodes[x][0];
-    start(l === null ? null : l, { ...s, kind: X, side: 0, spine: s.side === 0 ? s.spine + 1 : 1, path: (s.path << 1) & 15, plen: Math.min(s.plen + 1, 4) }, s);
+    start(l, { ...s, side: 0, spine: s.side === 0 ? s.spine + 1 : 1, path: (s.path << 1) & 15, plen: Math.min(s.plen + 1, 4) });
   };
   // `start` recurses only down left children, so its depth is that of a chain
   // of left children; everything else goes through the stack.
-  start(known && known.root, { side: 1, spine: 0, path: 0, plen: 0, h0: 0, h1: 0, list: 0, index: 0, kind: T }, null);
+  start(known && known.root, { side: 1, spine: 0, path: 0, plen: 0, h0: 0, h1: 0 });
   while (stack.length) {
     const f = stack[stack.length - 1];
     if (f.left < 0) {
       f.left = result;
       const li = result, s = f.s;
-      let r: Slot = f.fork && li === 0 ? head(f.fork) : li > 0 && nodes[li][0] === 0 ? tail(s) : { ...s, kind: X };
-      r = { ...r, side: 1, spine: 0, path: ((s.path << 1) | 1) & 15, plen: Math.min(s.plen + 1, 4), h0: mix(token[li], args[li]), h1: s.h0 };
+      const r: Slot = { side: 1, spine: 0, path: ((s.path << 1) | 1) & 15, plen: Math.min(s.plen + 1, 4), h0: mix(token[li], args[li]), h1: s.h0 };
       const rx = f.x === null ? null : known!.nodes[f.x][1];
-      start(rx, r, null);
+      start(rx, r);
     } else {
       stack.pop();
       nodes.push([f.left, result]);

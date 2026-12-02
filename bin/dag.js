@@ -400,26 +400,18 @@ var fin = (h) => {
   h = Math.imul(h, 2246822507);
   return (h ^ h >>> 16) >>> 0;
 };
-var UNKNOWN = 0;
 var LEAF = 1;
 var NEW = 2;
 var REF = 3;
-var X = 0;
-var H = 1;
-var T = 2;
-var KINDS = 3;
-var TAGS = 32;
-var SETS = TAGS * KINDS;
-var BASE = 6;
+var SETS = 32;
+var CONTEXTS = 6;
+var INPUTS = 2 * CONTEXTS + 1;
 var TABLE_BITS = 24;
 var RATE = Array.from({ length: 256 }, (_, n) => Math.floor(131072 / (2 * n + 3)));
-var NX = [-1, 0, -1, 1, -2, 0, -2, 2, -1, 1, -3, 0, -2, 2, 3, -3];
-var NY = [0, -1, -1, -1, 0, -2, -1, -1, -2, -2, 0, -3, -2, -2, -1, -1];
 var MANTISSA = [32768, 35734, 38968, 42495, 46341, 50535, 55109, 60097];
 var value = (k) => Math.floor(MANTISSA[k & 7] * 2 ** (k >> 3) / 32768);
 var CODED = ["fast", "weight", "slowWeight", "slowScale", "slowLimit", "rate", "decay", "minRate"];
 var DEFAULTS = {
-  shapes: [[1, 1], [2, 2], [3, 3], [4, 4], [6, 6], [8, 1], [1, 8], [16, 0], [0, 16], [2, 4], [4, 2]],
   fast: 56,
   weight: 120,
   slowWeight: 104,
@@ -441,11 +433,7 @@ function header(code, given) {
   };
   if (!put(given ? 1 : 0, 1))
     return DEFAULTS;
-  const shapes = [];
-  const n = put(given ? given.shapes.length : 0, 5);
-  for (let i = 0; i < n; i++)
-    shapes.push([put(given ? given.shapes[i][0] : 0, 5), put(given ? given.shapes[i][1] : 0, 5)]);
-  const p = { shapes };
+  const p = {};
   for (const k of CODED)
     p[k] = put(given ? given[k] : 0, 8);
   p.learn = put(given ? given.learn : 0, 4);
@@ -460,25 +448,16 @@ var Model = class {
     this.fastN = new Uint8Array(1 << TABLE_BITS);
     this.slow = new Uint16Array(1 << TABLE_BITS);
     this.slowN = new Uint8Array(1 << TABLE_BITS);
-    this.w1Set = new Uint8Array(SETS + 65536);
-    this.w1Uses = new Uint16Array(SETS + 65536);
-    this.w2Set = new Uint8Array(SETS * 16);
-    this.apm = new Uint16Array(SETS * 4096 * 25);
-    this.apmSet = new Uint8Array(SETS * 4096);
-    this.parent = [-1];
-    this.at = [0];
-    this.atKind = [0];
-    this.outcome = [[[], [], []]];
-    this.nested = [[[], [], []]];
+    this.w1 = new Int32Array(SETS * INPUTS);
+    this.w1Set = new Uint8Array(SETS);
+    this.w1Uses = new Uint16Array(SETS);
+    this.w2 = new Int32Array(SETS * INPUTS);
+    this.w2Set = new Uint8Array(SETS);
+    this.apm = new Uint16Array(SETS * 25);
+    this.apmSet = new Uint8Array(SETS);
     this.history = new Int32Array(8);
     this.count = 0;
-    this.pattern = 0;
-    this.grid = false;
-    this.kind = 0;
-    this.shapes = p.shapes;
-    this.contexts = BASE + p.shapes.length;
-    this.inputs = 2 * this.contexts + 1;
-    this.reach = Math.max(3, ...p.shapes.map(([, ry]) => ry));
+    this.ctx = new Uint32Array(CONTEXTS);
     this.fastMax = value(p.fast);
     this.w0 = value(p.weight);
     this.w0slow = value(p.slowWeight);
@@ -490,29 +469,8 @@ var Model = class {
     this.learnShift = p.learn;
     this.apmRate = p.apmRate;
     this.apmWeight = p.apmWeight;
-    this.ctx = new Uint32Array(this.contexts);
-    this.w1 = new Int32Array((SETS + 65536) * this.inputs);
-    this.w2 = new Int32Array(SETS * 16 * this.inputs);
   }
-  intern(list, kind, i) {
-    const existing = this.nested[list][kind][i];
-    if (existing !== void 0)
-      return existing;
-    const id = this.parent.length;
-    this.parent.push(list);
-    this.at.push(i);
-    this.atKind.push(kind);
-    this.outcome.push([[], [], []]);
-    this.nested.push([[], [], []]);
-    this.nested[list][kind][i] = id;
-    return id;
-  }
-  seen(list, kind, i) {
-    return list < 0 || i < 0 ? UNKNOWN : this.outcome[list][kind][i] ?? UNKNOWN;
-  }
-  record(s, o) {
-    if (s.kind !== X)
-      this.outcome[s.list][s.kind][s.index] = o;
+  record(o) {
     this.history[this.count++ & 7] = o;
   }
   enter(s) {
@@ -520,41 +478,19 @@ var Model = class {
     for (let i = 0; i < 8; i++)
       hh = mix(hh, this.history[this.count - 1 - i & 7] + 1);
     const c = this.ctx;
-    c[0] = mix(mix(1, s.side), s.kind);
-    c[1] = mix(mix(mix(mix(2, s.side), s.spine), s.h0), s.kind);
-    c[2] = mix(mix(mix(3, s.path), s.plen), s.kind);
-    c[3] = mix(mix(4, hh), s.kind);
-    c[4] = mix(mix(mix(5, s.side), s.spine), s.kind);
-    c[5] = mix(mix(mix(mix(mix(6, s.side), s.spine), s.h0), s.h1), s.kind);
-    this.pattern = 0;
-    this.grid = s.kind !== X && this.parent[s.list] >= 0;
-    if (this.grid) {
-      const p = this.parent[s.list], j = this.at[s.list], pk = this.atKind[s.list];
-      const rows = [s.list];
-      for (let dy = 1; dy <= this.reach; dy++)
-        rows.push(j - dy < 0 ? -1 : this.nested[p][pk][j - dy] ?? -1);
-      for (let q = 0; q < 16; q++)
-        if (this.seen(rows[-NY[q]], s.kind, s.index + NX[q]) === NEW)
-          this.pattern |= 1 << q;
-      this.shapes.forEach(([rx, ry], i) => {
-        let h = mix(100 + i, s.kind);
-        for (let dy = -ry; dy <= 0; dy++)
-          for (let dx = -rx; dx <= rx; dx++)
-            if (dy < 0 || dx < 0)
-              h = mix(h, this.seen(rows[-dy], s.kind, s.index + dx));
-        c[BASE + i] = h;
-      });
-    } else
-      this.shapes.forEach((_, i) => c[BASE + i] = mix(200 + i, s.kind));
-    this.kind = s.kind;
+    c[0] = mix(1, s.side);
+    c[1] = mix(mix(mix(2, s.side), s.spine), s.h0);
+    c[2] = mix(mix(3, s.path), s.plen);
+    c[3] = mix(4, hh);
+    c[4] = mix(mix(5, s.side), s.spine);
+    c[5] = mix(mix(mix(mix(6, s.side), s.spine), s.h0), s.h1);
   }
   /** Codes one decision: tag 0 asks "△?", 1 "written earlier?", 2 bit k of a position whose higher bits are v. */
   decide(code, tag, k, v, bit) {
     const ti = tag < 2 ? tag : 2 + Math.min(k, 29);
     const tc = tag < 2 ? tag + 1 : mix(mix(3, k), v);
-    const base = ti * KINDS + this.kind;
     const slots = [], x = [];
-    for (let i = 0; i < this.contexts; i++) {
+    for (let i = 0; i < CONTEXTS; i++) {
       const h = fin(mix(mix(this.ctx[i], tc), i)), ix = h & (1 << TABLE_BITS) - 1, ck = h >>> 24;
       if (this.check[ix] !== ck) {
         this.check[ix] = ck;
@@ -567,14 +503,11 @@ var Model = class {
       x.push(this.fast[ix], this.slowN[ix] ? STRETCH[this.slow[ix]] * this.slowScale >> 8 : 0);
     }
     x.push(256);
-    const set1 = this.grid && tag === 0 && this.kind === H ? SETS + this.pattern : base;
-    const set2 = base * 16 + (this.grid ? this.pattern & 15 : 0);
-    const seta = base * 4096 + (this.grid ? this.pattern & 4095 : 0);
-    const d1 = this.mix(this.w1, this.w1Set, set1, x), d2 = this.mix(this.w2, this.w2Set, set2, x);
+    const d1 = this.mix(this.w1, this.w1Set, ti, x), d2 = this.mix(this.w2, this.w2Set, ti, x);
     const dm = d1 + d2 >> 1, pm = squash(dm);
-    const a = seta * 25;
-    if (!this.apmSet[seta]) {
-      this.apmSet[seta] = 1;
+    const a = ti * 25;
+    if (!this.apmSet[ti]) {
+      this.apmSet[ti] = 1;
       for (let j = 0; j < 25; j++)
         this.apm[a + j] = squash(j * 256 - 3072);
     }
@@ -583,12 +516,12 @@ var Model = class {
     let p = pm * (4 - this.apmWeight) + pa * this.apmWeight >> 2;
     p = p < 1 ? 1 : p > 65535 ? 65535 : p;
     const r = code(bit, p);
-    const uses = this.w1Uses[set1];
+    const uses = this.w1Uses[ti];
     if (uses < 65535)
-      this.w1Uses[set1]++;
+      this.w1Uses[ti]++;
     const rate = Math.max(Math.floor(this.rate * this.decay / (this.decay + uses)), this.minRate);
-    this.learn(this.w1, set1, x, (r << 16) - squash(d1), rate);
-    this.learn(this.w2, set2, x, (r << 16) - squash(d2), 65536);
+    this.learn(this.w1, ti, x, (r << 16) - squash(d1), rate);
+    this.learn(this.w2, ti, x, (r << 16) - squash(d2), 65536);
     this.apm[ai] += ((r << 16) - this.apm[ai]) * (256 - wf) >> 8 + this.apmRate;
     this.apm[ai + 1] += ((r << 16) - this.apm[ai + 1]) * wf >> 8 + this.apmRate;
     for (const ix of slots) {
@@ -602,20 +535,20 @@ var Model = class {
     return r;
   }
   mix(w, initialized, set, x) {
-    const o = set * this.inputs;
+    const o = set * INPUTS;
     if (!initialized[set]) {
       initialized[set] = 1;
-      for (let i = 0; i < this.inputs; i++)
-        w[o + i] = i === this.inputs - 1 ? 0 : i & 1 ? this.w0slow : this.w0;
+      for (let i = 0; i < INPUTS; i++)
+        w[o + i] = i === INPUTS - 1 ? 0 : i & 1 ? this.w0slow : this.w0;
     }
     let dot = 0;
-    for (let i = 0; i < this.inputs; i++)
+    for (let i = 0; i < INPUTS; i++)
       dot += w[o + i] * x[i];
     return clamp(Math.floor(dot / 65536));
   }
   learn(w, set, x, err, rate) {
-    const o = set * this.inputs, round = 2 ** (this.learnShift - 1), scale = 2 ** this.learnShift;
-    for (let i = 0; i < this.inputs; i++)
+    const o = set * INPUTS, round = 2 ** (this.learnShift - 1), scale = 2 ** this.learnShift;
+    for (let i = 0; i < INPUTS; i++)
       w[o + i] += Math.floor((Math.trunc(x[i] * err * rate / 65536) + round) / scale);
   }
 };
@@ -652,14 +585,12 @@ function walk(code, known, params) {
   const nodes = [[0, 0]];
   const token = [0], args = [0];
   const written = /* @__PURE__ */ new Map();
-  const head = (s) => s.kind === T ? { ...s, list: s.list, index: s.index, kind: H } : { ...s, list: model.intern(s.list, s.kind, s.index), index: 0, kind: H };
-  const tail = (s) => s.kind === T ? { ...s, list: s.list, index: s.index + 1, kind: T } : { ...s, list: model.intern(s.list, s.kind, s.index), index: 1, kind: T };
   const stack = [];
   let result = 0;
-  const start = (x, s, fork) => {
+  const start = (x, s) => {
     model.enter(s);
     if (model.decide(code, 0, 0, 0, x === 0 ? 1 : 0)) {
-      model.record(s, LEAF);
+      model.record(LEAF);
       result = 0;
       return;
     }
@@ -672,27 +603,26 @@ function walk(code, known, params) {
         v = v * 2 + model.decide(code, 2, k, v, i >> k & 1);
       if (v >= n)
         raise("dagz: reference to a node not yet written");
-      model.record(s, REF);
+      model.record(REF);
       token[v + 1] = v + 1;
       args[v + 1] = 0;
       result = v + 1;
       return;
     }
-    model.record(s, NEW);
-    stack.push({ x, s, fork, left: -1 });
+    model.record(NEW);
+    stack.push({ x, s, left: -1 });
     const l = x === null ? null : known.nodes[x][0];
-    start(l === null ? null : l, { ...s, kind: X, side: 0, spine: s.side === 0 ? s.spine + 1 : 1, path: s.path << 1 & 15, plen: Math.min(s.plen + 1, 4) }, s);
+    start(l, { ...s, side: 0, spine: s.side === 0 ? s.spine + 1 : 1, path: s.path << 1 & 15, plen: Math.min(s.plen + 1, 4) });
   };
-  start(known && known.root, { side: 1, spine: 0, path: 0, plen: 0, h0: 0, h1: 0, list: 0, index: 0, kind: T }, null);
+  start(known && known.root, { side: 1, spine: 0, path: 0, plen: 0, h0: 0, h1: 0 });
   while (stack.length) {
     const f = stack[stack.length - 1];
     if (f.left < 0) {
       f.left = result;
       const li = result, s = f.s;
-      let r = f.fork && li === 0 ? head(f.fork) : li > 0 && nodes[li][0] === 0 ? tail(s) : { ...s, kind: X };
-      r = { ...r, side: 1, spine: 0, path: (s.path << 1 | 1) & 15, plen: Math.min(s.plen + 1, 4), h0: mix(token[li], args[li]), h1: s.h0 };
+      const r = { side: 1, spine: 0, path: (s.path << 1 | 1) & 15, plen: Math.min(s.plen + 1, 4), h0: mix(token[li], args[li]), h1: s.h0 };
       const rx = f.x === null ? null : known.nodes[f.x][1];
-      start(rx, r, null);
+      start(rx, r);
     } else {
       stack.pop();
       nodes.push([f.left, result]);
