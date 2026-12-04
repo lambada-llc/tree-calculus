@@ -397,41 +397,19 @@ var CONTEXTS = 6;
 var INPUTS = 2 * CONTEXTS + 1;
 var TABLE_BITS = 24;
 var RATE = Array.from({ length: 256 }, (_, n) => Math.floor(131072 / (2 * n + 3)));
-var MANTISSA = [32768, 35734, 38968, 42495, 46341, 50535, 55109, 60097];
-var value = (k) => Math.floor(MANTISSA[k & 7] * 2 ** (k >> 3) / 32768);
-var CODED = ["fast", "weight", "slowWeight", "slowScale", "slowLimit", "rate", "decay", "minRate"];
-var DEFAULTS = {
-  fast: 56,
-  weight: 120,
-  slowWeight: 104,
-  slowScale: 40,
-  slowLimit: 64,
-  rate: 136,
-  decay: 48,
-  minRate: 120,
-  learn: 11,
-  apmRate: 6,
-  apmWeight: 2
-};
-function header(code, given) {
-  const put = (v, bits) => {
-    let r = 0;
-    for (let i = bits - 1; i >= 0; i--)
-      r = r * 2 + code(v >> i & 1, 32768);
-    return r;
-  };
-  if (!put(given ? 1 : 0, 1))
-    return DEFAULTS;
-  const p = {};
-  for (const k of CODED)
-    p[k] = put(given ? given[k] : 0, 8);
-  p.learn = put(given ? given.learn : 0, 4);
-  p.apmRate = put(given ? given.apmRate : 0, 4);
-  p.apmWeight = put(given ? given.apmWeight : 0, 2);
-  return p;
-}
+var FAST = 128;
+var WEIGHT = 27554;
+var SLOW_WEIGHT = 50535;
+var SLOW_SCALE = 64;
+var SLOW_LIMIT = 20;
+var RATE0 = 262144;
+var DECAY = 64;
+var MIN_RATE = 8933;
+var LEARN = 11;
+var APM_RATE = 8;
+var APM_WEIGHT = 3;
 var Model = class {
-  constructor(p) {
+  constructor() {
     this.check = new Uint8Array(1 << TABLE_BITS);
     this.fast = new Int16Array(1 << TABLE_BITS);
     this.fastN = new Uint8Array(1 << TABLE_BITS);
@@ -447,17 +425,6 @@ var Model = class {
     this.history = new Int32Array(8);
     this.count = 0;
     this.ctx = new Uint32Array(CONTEXTS);
-    this.fastMax = value(p.fast);
-    this.w0 = value(p.weight);
-    this.w0slow = value(p.slowWeight);
-    this.slowScale = value(p.slowScale);
-    this.slowLimit = Math.min(value(p.slowLimit), 255);
-    this.rate = value(p.rate);
-    this.decay = value(p.decay);
-    this.minRate = value(p.minRate);
-    this.learnShift = p.learn;
-    this.apmRate = p.apmRate;
-    this.apmWeight = p.apmWeight;
   }
   record(o) {
     this.history[this.count++ & 7] = o;
@@ -489,7 +456,7 @@ var Model = class {
         this.slowN[ix] = 0;
       }
       slots.push(ix);
-      x.push(this.fast[ix], this.slowN[ix] ? STRETCH[this.slow[ix]] * this.slowScale >> 8 : 0);
+      x.push(this.fast[ix], this.slowN[ix] ? STRETCH[this.slow[ix]] * SLOW_SCALE >> 8 : 0);
     }
     x.push(256);
     const d1 = this.mix(this.w1, this.w1Set, ti, x), d2 = this.mix(this.w2, this.w2Set, ti, x);
@@ -502,23 +469,23 @@ var Model = class {
     }
     const pos = dm + 3072, ai = a + (pos >> 8), wf = pos & 255;
     const pa = this.apm[ai] * (256 - wf) + this.apm[ai + 1] * wf >> 8;
-    let p = pm * (4 - this.apmWeight) + pa * this.apmWeight >> 2;
+    let p = pm * (4 - APM_WEIGHT) + pa * APM_WEIGHT >> 2;
     p = p < 1 ? 1 : p > 65535 ? 65535 : p;
     const r = code(bit, p);
     const uses = this.w1Uses[ti];
     if (uses < 65535)
       this.w1Uses[ti]++;
-    const rate = Math.max(Math.floor(this.rate * this.decay / (this.decay + uses)), this.minRate);
+    const rate = Math.max(Math.floor(RATE0 * DECAY / (DECAY + uses)), MIN_RATE);
     this.learn(this.w1, ti, x, (r << 16) - squash(d1), rate);
     this.learn(this.w2, ti, x, (r << 16) - squash(d2), 65536);
-    this.apm[ai] += ((r << 16) - this.apm[ai]) * (256 - wf) >> 8 + this.apmRate;
-    this.apm[ai + 1] += ((r << 16) - this.apm[ai + 1]) * wf >> 8 + this.apmRate;
+    this.apm[ai] += ((r << 16) - this.apm[ai]) * (256 - wf) >> 8 + APM_RATE;
+    this.apm[ai + 1] += ((r << 16) - this.apm[ai + 1]) * wf >> 8 + APM_RATE;
     for (const ix of slots) {
-      this.fast[ix] += (r ? this.fastMax : -this.fastMax) - this.fast[ix] >> this.fastN[ix];
+      this.fast[ix] += (r ? FAST : -FAST) - this.fast[ix] >> this.fastN[ix];
       if (this.fastN[ix] < 2)
         this.fastN[ix]++;
       this.slow[ix] += Math.floor(((r << 16) - this.slow[ix]) * RATE[this.slowN[ix]] / 65536);
-      if (this.slowN[ix] < this.slowLimit)
+      if (this.slowN[ix] < SLOW_LIMIT)
         this.slowN[ix]++;
     }
     return r;
@@ -528,7 +495,7 @@ var Model = class {
     if (!initialized[set]) {
       initialized[set] = 1;
       for (let i = 0; i < INPUTS; i++)
-        w[o + i] = i === INPUTS - 1 ? 0 : i & 1 ? this.w0slow : this.w0;
+        w[o + i] = i === INPUTS - 1 ? 0 : i & 1 ? SLOW_WEIGHT : WEIGHT;
     }
     let dot = 0;
     for (let i = 0; i < INPUTS; i++)
@@ -536,7 +503,7 @@ var Model = class {
     return clamp(Math.floor(dot / 65536));
   }
   learn(w, set, x, err, rate) {
-    const o = set * INPUTS, round = 2 ** (this.learnShift - 1), scale = 2 ** this.learnShift;
+    const o = set * INPUTS, round = 2 ** (LEARN - 1), scale = 2 ** LEARN;
     for (let i = 0; i < INPUTS; i++)
       w[o + i] += Math.floor((Math.trunc(x[i] * err * rate / 65536) + round) / scale);
   }
@@ -569,8 +536,8 @@ var Decoder = class {
     return bit;
   }
 };
-function walk(code, known, params) {
-  const model = new Model(header(code, params));
+function walk(code, known) {
+  const model = new Model();
   const nodes = [[0, 0]];
   const token = [0], args = [0];
   const written = /* @__PURE__ */ new Map();
@@ -705,9 +672,9 @@ if (typeof require !== "undefined" && require.main === module) {
     } else {
       const content = raw_arg === "-" ? new Uint8Array((0, import_fs.readFileSync)(0)) : input_mode_file ? new Uint8Array((0, import_fs.readFileSync)(raw_arg)) : text_enc.encode(raw_arg);
       input_mode_file = false;
-      const [value2, format] = formatters_infer[current_format](content);
+      const [value, format] = formatters_infer[current_format](content);
       last_format = format;
-      current_value = lazy_stacks_default.apply(current_value, value2);
+      current_value = lazy_stacks_default.apply(current_value, value);
     }
   }
   if (last_format == "buffer")

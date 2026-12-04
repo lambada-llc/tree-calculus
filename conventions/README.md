@@ -116,4 +116,4 @@ A file is a compressed DAG. Every node applies one node to another, with `△` a
 
 The DAG is written as a preorder walk from the root: each child is `△`, a node written earlier (by the position it was written at), or a new node, whose children follow. Each choice is made one bit at a time and arithmetic coded under a prediction that mixes adaptive contexts, all of which read the walk: the child's side, how many left children deep it is, the head and argument count of the applications it is an argument of, the last few sides and choices. No context knows about lists or any other data encoding, so data is as cheap as the tree that produces it.
 
-A header at the start sets the model's parameters, so an encoder can fit them to the file. Everything is integer arithmetic, so implementations agree bit for bit.
+The model's settings are fixed, so a file is nothing but the coded walk. Everything is integer arithmetic, so implementations agree bit for bit.

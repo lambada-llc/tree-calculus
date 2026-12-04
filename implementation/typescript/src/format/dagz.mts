@@ -12,7 +12,6 @@
 // it is, the head and argument count of the applications it is an argument of,
 // the last few sides and choices. None of them knows about lists or any other
 // data encoding: data is cheap when the tree that produces it is small.
-// A header sets the model's parameters, so an encoder can fit them to the file.
 // Everything is integer arithmetic, so encoder and decoder agree bit for bit on
 // any platform.
 
@@ -62,64 +61,23 @@ const INPUTS = 2 * CONTEXTS + 1;
 const TABLE_BITS = 24;
 const RATE = Array.from({ length: 256 }, (_, n) => Math.floor(131072 / (2 * n + 3)));
 
-/**
- * The model's parameters, which a file carries in its header. Values that
- * scale are stored as codes k, standing for 2^(k/8).
- */
-export type Params = {
-  fast: number,        // a context's fast state lives in [-fast, fast] and moves 1/2, 1/4, then 1/4 of the way
-  weight: number,      // initial weight of a fast state, 16.16
-  slowWeight: number,  // ... and of a slow one
-  slowScale: number,   // a slow state's stretch enters the mixer × slowScale/256
-  slowLimit: number,   // a slow state moves 1/(n + 1.5) of the way, n ≤ slowLimit
-  rate: number,        // the first mixer's learning rate starts at rate·decay/(decay + n) after n uses of a set
-  decay: number,
-  minRate: number,     // ... but never below minRate
-  learn: number,       // weights move by input × error × rate / 2^(16 + learn)
-  apmRate: number,     // the final adjustment moves 1/2^apmRate of the way
-  apmWeight: number,   // ... and counts apmWeight/4
-};
-const MANTISSA = [32768, 35734, 38968, 42495, 46341, 50535, 55109, 60097];
-const value = (k: number) => Math.floor(MANTISSA[k & 7] * 2 ** (k >> 3) / 32768);
-const CODED = ['fast', 'weight', 'slowWeight', 'slowScale', 'slowLimit', 'rate', 'decay', 'minRate'] as const;
-
-/** The parameters a file without its own uses. */
-const DEFAULTS: Params = {
-  fast: 56, weight: 120, slowWeight: 104, slowScale: 40, slowLimit: 64, rate: 136, decay: 48, minRate: 120,
-  learn: 11, apmRate: 6, apmWeight: 2,
-};
-
-// The header is one bit, then the parameters if that bit is set.
-function header(code: (bit: number, p: number) => number, given?: Params): Params {
-  const put = (v: number, bits: number) => {
-    let r = 0;
-    for (let i = bits - 1; i >= 0; i--) r = r * 2 + code((v >> i) & 1, 32768);
-    return r;
-  };
-  if (!put(given ? 1 : 0, 1)) return DEFAULTS;
-  const p = {} as Params;
-  for (const k of CODED) p[k] = put(given ? given[k] : 0, 8);
-  p.learn = put(given ? given.learn : 0, 4);
-  p.apmRate = put(given ? given.apmRate : 0, 4);
-  p.apmWeight = put(given ? given.apmWeight : 0, 2);
-  return p;
-}
+// The model's settings. They were fitted on a large image decoder and also
+// suit the compiler and the QR renderer better than round values did.
+const FAST = 128;            // a context's fast state lives in [-FAST, FAST] and moves 1/2, 1/4, then 1/4 of the way
+const WEIGHT = 27554;        // initial weight of a fast state, 16.16
+const SLOW_WEIGHT = 50535;   // ... and of a slow one
+const SLOW_SCALE = 64;       // a slow state's stretch enters the mixer × SLOW_SCALE/256
+const SLOW_LIMIT = 20;       // a slow state moves 1/(n + 1.5) of the way, n ≤ SLOW_LIMIT
+const RATE0 = 262144;        // the first mixer's learning rate starts at RATE0·DECAY/(DECAY + n) after n uses of a set
+const DECAY = 64;
+const MIN_RATE = 8933;       // ... but never below MIN_RATE
+const LEARN = 11;            // weights move by input × error × rate / 2^(16 + LEARN)
+const APM_RATE = 8;          // the final adjustment moves 1/2^APM_RATE of the way
+const APM_WEIGHT = 3;        // ... and counts APM_WEIGHT/4
 
 type Slot = { side: number, spine: number, path: number, plen: number, h0: number, h1: number };
 
 class Model {
-  private readonly fastMax: number;
-  private readonly w0: number;
-  private readonly w0slow: number;
-  private readonly slowScale: number;
-  private readonly slowLimit: number;
-  private readonly rate: number;
-  private readonly decay: number;
-  private readonly minRate: number;
-  private readonly learnShift: number;
-  private readonly apmRate: number;
-  private readonly apmWeight: number;
-
   // Context states, direct mapped by hash with an 8-bit check.
   private check = new Uint8Array(1 << TABLE_BITS);
   private fast = new Int16Array(1 << TABLE_BITS);
@@ -136,20 +94,6 @@ class Model {
   private history = new Int32Array(8);
   private count = 0;
   private ctx = new Uint32Array(CONTEXTS);
-
-  constructor(p: Params) {
-    this.fastMax = value(p.fast);
-    this.w0 = value(p.weight);
-    this.w0slow = value(p.slowWeight);
-    this.slowScale = value(p.slowScale);
-    this.slowLimit = Math.min(value(p.slowLimit), 255);
-    this.rate = value(p.rate);
-    this.decay = value(p.decay);
-    this.minRate = value(p.minRate);
-    this.learnShift = p.learn;
-    this.apmRate = p.apmRate;
-    this.apmWeight = p.apmWeight;
-  }
 
   record(o: number): void {
     this.history[this.count++ & 7] = o;
@@ -178,7 +122,7 @@ class Model {
         this.check[ix] = ck; this.fast[ix] = 0; this.fastN[ix] = 0; this.slow[ix] = 32768; this.slowN[ix] = 0;
       }
       slots.push(ix);
-      x.push(this.fast[ix], this.slowN[ix] ? (STRETCH[this.slow[ix]] * this.slowScale) >> 8 : 0);
+      x.push(this.fast[ix], this.slowN[ix] ? (STRETCH[this.slow[ix]] * SLOW_SCALE) >> 8 : 0);
     }
     x.push(256);
     const d1 = this.mix(this.w1, this.w1Set, ti, x), d2 = this.mix(this.w2, this.w2Set, ti, x);
@@ -187,22 +131,22 @@ class Model {
     if (!this.apmSet[ti]) { this.apmSet[ti] = 1; for (let j = 0; j < 25; j++) this.apm[a + j] = squash(j * 256 - 3072); }
     const pos = dm + 3072, ai = a + (pos >> 8), wf = pos & 255;
     const pa = (this.apm[ai] * (256 - wf) + this.apm[ai + 1] * wf) >> 8;
-    let p = (pm * (4 - this.apmWeight) + pa * this.apmWeight) >> 2;
+    let p = (pm * (4 - APM_WEIGHT) + pa * APM_WEIGHT) >> 2;
     p = p < 1 ? 1 : p > 65535 ? 65535 : p;
 
     const r = code(bit, p);
     const uses = this.w1Uses[ti];
     if (uses < 65535) this.w1Uses[ti]++;
-    const rate = Math.max(Math.floor(this.rate * this.decay / (this.decay + uses)), this.minRate);
+    const rate = Math.max(Math.floor(RATE0 * DECAY / (DECAY + uses)), MIN_RATE);
     this.learn(this.w1, ti, x, (r << 16) - squash(d1), rate);
     this.learn(this.w2, ti, x, (r << 16) - squash(d2), 65536);
-    this.apm[ai] += (((r << 16) - this.apm[ai]) * (256 - wf)) >> (8 + this.apmRate);
-    this.apm[ai + 1] += (((r << 16) - this.apm[ai + 1]) * wf) >> (8 + this.apmRate);
+    this.apm[ai] += (((r << 16) - this.apm[ai]) * (256 - wf)) >> (8 + APM_RATE);
+    this.apm[ai + 1] += (((r << 16) - this.apm[ai + 1]) * wf) >> (8 + APM_RATE);
     for (const ix of slots) {
-      this.fast[ix] += ((r ? this.fastMax : -this.fastMax) - this.fast[ix]) >> this.fastN[ix];
+      this.fast[ix] += ((r ? FAST : -FAST) - this.fast[ix]) >> this.fastN[ix];
       if (this.fastN[ix] < 2) this.fastN[ix]++;
       this.slow[ix] += Math.floor(((r << 16) - this.slow[ix]) * RATE[this.slowN[ix]] / 65536);
-      if (this.slowN[ix] < this.slowLimit) this.slowN[ix]++;
+      if (this.slowN[ix] < SLOW_LIMIT) this.slowN[ix]++;
     }
     return r;
   }
@@ -211,14 +155,14 @@ class Model {
     const o = set * INPUTS;
     if (!initialized[set]) {
       initialized[set] = 1;
-      for (let i = 0; i < INPUTS; i++) w[o + i] = i === INPUTS - 1 ? 0 : i & 1 ? this.w0slow : this.w0;
+      for (let i = 0; i < INPUTS; i++) w[o + i] = i === INPUTS - 1 ? 0 : i & 1 ? SLOW_WEIGHT : WEIGHT;
     }
     let dot = 0;
     for (let i = 0; i < INPUTS; i++) dot += w[o + i] * x[i];
     return clamp(Math.floor(dot / 65536));
   }
   private learn(w: Int32Array, set: number, x: number[], err: number, rate: number): void {
-    const o = set * INPUTS, round = 2 ** (this.learnShift - 1), scale = 2 ** this.learnShift;
+    const o = set * INPUTS, round = 2 ** (LEARN - 1), scale = 2 ** LEARN;
     for (let i = 0; i < INPUTS; i++) w[o + i] += Math.floor((Math.trunc(x[i] * err * rate / 65536) + round) / scale);
   }
 }
@@ -289,8 +233,8 @@ class Decoder {
 
 type Code = (bit: number, p: number) => number;
 
-function walk(code: Code, known: Dag | null, params?: Params): Dag {
-  const model = new Model(header(code, params));
+function walk(code: Code, known: Dag | null): Dag {
+  const model = new Model();
   const nodes: [number, number][] = [[0, 0]];
   // A node's head: the token its leftmost chain starts at, and how many
   // arguments that chain applies it to.
@@ -345,10 +289,9 @@ function walk(code: Code, known: Dag | null, params?: Params): Dag {
   return { nodes, root: result };
 }
 
-/** Encodes a DAG, with the given parameters in its header, or none and the defaults. */
-export function encode(dag: Dag, params?: Params): Uint8Array {
+export function encode(dag: Dag): Uint8Array {
   const encoder = new Encoder();
-  walk((bit, p) => encoder.code(bit, p), dag, params);
+  walk((bit, p) => encoder.code(bit, p), dag);
   return encoder.finish();
 }
 
