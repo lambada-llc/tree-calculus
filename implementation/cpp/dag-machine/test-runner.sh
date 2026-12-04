@@ -91,14 +91,19 @@ check "and keeps its answer apart from the eager runner's" 1 "$(ls "$CACHE/lazy-
 # A transformer keeps its outputs in the same cache, under transform-v1: asked
 # the same thing again, a fresh process answers without spawning the runner.
 # The program is the identity, fork(stem(stem △), △), so the answer is the input.
-transform() { # -> the output, then the runner's stats lines
+# The runner's stats go to a file of the call's own, never into the output: it
+# reports a command after answering it, so on a shared stream its last line can
+# land straight after the unterminated answer, and a runner can outlive its
+# client long enough to write into a file the next call reuses.
+transform() { # stats-file -> the output
   TREE_CALCULUS_RUNNER=eager TREE_CALCULUS_CACHE=$CACHE RUNNER_STATS=1 node -e '
     const tc = require(process.argv[1]);
     process.stdout.write(tc.transformer(tc.evaluator, "s △ △\nu △ s\nsu △ u\nid su △\nid\n")("hello"));
-  ' "$DAG_JS" 2>&1
+  ' "$DAG_JS" 2>"$1"
 }
-check "transformer answers" "hello" "$(transform | grep -v runner-stats)"
-check "a kept transform spawns no runner" "hello" "$(transform)"
+check "transformer answers" "hello" "$(transform "$CACHE/transform-1.stats")"
+check "a kept transform spawns no runner" "hello" \
+  "$(transform "$CACHE/transform-2.stats")$(cat "$CACHE/transform-2.stats")"
 check "it is kept in transform-v1" 1 "$(ls "$CACHE/eager-fastest-v1/transform-v1" | wc -l)"
 
 # A runner lives as long as its client and no longer: each holds only its own
