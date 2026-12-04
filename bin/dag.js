@@ -408,17 +408,15 @@ var CONTEXTS = 6;
 var INPUTS = 2 * CONTEXTS + 1;
 var TABLE_BITS = 24;
 var RATE = Array.from({ length: 256 }, (_, n) => Math.floor(131072 / (2 * n + 3)));
-var FAST = 128;
-var WEIGHT = 27554;
-var SLOW_WEIGHT = 50535;
-var SLOW_SCALE = 64;
-var SLOW_LIMIT = 20;
-var RATE0 = 262144;
-var DECAY = 64;
-var MIN_RATE = 8933;
-var LEARN = 11;
-var APM_RATE = 8;
-var APM_WEIGHT = 3;
+var FAST = 256;
+var WEIGHT = 16384;
+var SLOW_WEIGHT = 16384;
+var SLOW_SCALE = 128;
+var SLOW_LIMIT = 64;
+var SLOW_RATE = 8192;
+var LEARN = 12;
+var APM_RATE = 4;
+var APM_WEIGHT = 1;
 var Model = class {
   constructor() {
     this.check = new Uint8Array(1 << TABLE_BITS);
@@ -428,7 +426,6 @@ var Model = class {
     this.slowN = new Uint8Array(1 << TABLE_BITS);
     this.w1 = new Int32Array(SETS * INPUTS);
     this.w1Set = new Uint8Array(SETS);
-    this.w1Uses = new Uint16Array(SETS);
     this.w2 = new Int32Array(SETS * INPUTS);
     this.w2Set = new Uint8Array(SETS);
     this.apm = new Uint16Array(SETS * 25);
@@ -483,11 +480,7 @@ var Model = class {
     let p = pm * (4 - APM_WEIGHT) + pa * APM_WEIGHT >> 2;
     p = p < 1 ? 1 : p > 65535 ? 65535 : p;
     const r = code(bit, p);
-    const uses = this.w1Uses[ti];
-    if (uses < 65535)
-      this.w1Uses[ti]++;
-    const rate = Math.max(Math.floor(RATE0 * DECAY / (DECAY + uses)), MIN_RATE);
-    this.learn(this.w1, ti, x, (r << 16) - squash(d1), rate);
+    this.learn(this.w1, ti, x, (r << 16) - squash(d1), SLOW_RATE);
     this.learn(this.w2, ti, x, (r << 16) - squash(d2), 65536);
     this.apm[ai] += ((r << 16) - this.apm[ai]) * (256 - wf) >> 8 + APM_RATE;
     this.apm[ai + 1] += ((r << 16) - this.apm[ai + 1]) * wf >> 8 + APM_RATE;

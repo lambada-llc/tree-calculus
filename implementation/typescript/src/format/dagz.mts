@@ -61,19 +61,17 @@ const INPUTS = 2 * CONTEXTS + 1;
 const TABLE_BITS = 24;
 const RATE = Array.from({ length: 256 }, (_, n) => Math.floor(131072 / (2 * n + 3)));
 
-// The model's settings. They were fitted on a large image decoder and also
-// suit the compiler and the QR renderer better than round values did.
-const FAST = 128;            // a context's fast state lives in [-FAST, FAST] and moves 1/2, 1/4, then 1/4 of the way
-const WEIGHT = 27554;        // initial weight of a fast state, 16.16
-const SLOW_WEIGHT = 50535;   // ... and of a slow one
-const SLOW_SCALE = 64;       // a slow state's stretch enters the mixer × SLOW_SCALE/256
-const SLOW_LIMIT = 20;       // a slow state moves 1/(n + 1.5) of the way, n ≤ SLOW_LIMIT
-const RATE0 = 262144;        // the first mixer's learning rate starts at RATE0·DECAY/(DECAY + n) after n uses of a set
-const DECAY = 64;
-const MIN_RATE = 8933;       // ... but never below MIN_RATE
-const LEARN = 11;            // weights move by input × error × rate / 2^(16 + LEARN)
-const APM_RATE = 8;          // the final adjustment moves 1/2^APM_RATE of the way
-const APM_WEIGHT = 3;        // ... and counts APM_WEIGHT/4
+// The model's settings, round values fitted on a standard library of
+// programs. Logits are in 1/256 nat, weights 16.16 fixed point.
+const FAST = 256;            // a context's fast state lives in [-FAST, FAST] (±1 nat) and moves 1/2, 1/4, then 1/4 of the way
+const WEIGHT = 16384;        // initial weight of a fast state (1/4) ...
+const SLOW_WEIGHT = 16384;   // ... and of a slow one
+const SLOW_SCALE = 128;      // a slow state's stretch enters the mixer × SLOW_SCALE/256
+const SLOW_LIMIT = 64;       // a slow state moves 1/(n + 1.5) of the way, n ≤ SLOW_LIMIT: the mean of its first 64 bits, then a running one
+const SLOW_RATE = 8192;      // the first mixer learns at SLOW_RATE/65536 of the second's rate
+const LEARN = 12;            // weights move by input × error × rate / 2^(16 + LEARN)
+const APM_RATE = 4;          // the final adjustment moves 1/2^APM_RATE of the way
+const APM_WEIGHT = 1;        // ... and counts APM_WEIGHT/4
 
 type Slot = { side: number, spine: number, path: number, plen: number, h0: number, h1: number };
 
@@ -86,7 +84,6 @@ class Model {
   private slowN = new Uint8Array(1 << TABLE_BITS);
   private w1 = new Int32Array(SETS * INPUTS);
   private w1Set = new Uint8Array(SETS);
-  private w1Uses = new Uint16Array(SETS);
   private w2 = new Int32Array(SETS * INPUTS);
   private w2Set = new Uint8Array(SETS);
   private apm = new Uint16Array(SETS * 25);
@@ -135,10 +132,7 @@ class Model {
     p = p < 1 ? 1 : p > 65535 ? 65535 : p;
 
     const r = code(bit, p);
-    const uses = this.w1Uses[ti];
-    if (uses < 65535) this.w1Uses[ti]++;
-    const rate = Math.max(Math.floor(RATE0 * DECAY / (DECAY + uses)), MIN_RATE);
-    this.learn(this.w1, ti, x, (r << 16) - squash(d1), rate);
+    this.learn(this.w1, ti, x, (r << 16) - squash(d1), SLOW_RATE);
     this.learn(this.w2, ti, x, (r << 16) - squash(d2), 65536);
     this.apm[ai] += (((r << 16) - this.apm[ai]) * (256 - wf)) >> (8 + APM_RATE);
     this.apm[ai + 1] += (((r << 16) - this.apm[ai + 1]) * wf) >> (8 + APM_RATE);
