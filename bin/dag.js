@@ -542,6 +542,8 @@ var Decoder = class {
 };
 function walk(code, known) {
   const model = new Model();
+  if (code(0, 1))
+    raise("dagz: written by a later version of the format");
   const nodes = [[0, 0]];
   const token = [0], args = [0];
   const written = /* @__PURE__ */ new Map();

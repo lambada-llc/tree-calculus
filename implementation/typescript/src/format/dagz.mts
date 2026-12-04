@@ -229,6 +229,9 @@ type Code = (bit: number, p: number) => number;
 
 function walk(code: Code, known: Dag | null): Dag {
   const model = new Model();
+  // Room for a later version of the format: this decision is always 0 here,
+  // which costs 2^-16 of a bit, so a later version can announce itself with a 1.
+  if (code(0, 1)) raise('dagz: written by a later version of the format');
   const nodes: [number, number][] = [[0, 0]];
   // A node's head: the token its leftmost chain starts at, and how many
   // arguments that chain applies it to.
