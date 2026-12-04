@@ -408,41 +408,19 @@ var CONTEXTS = 6;
 var INPUTS = 2 * CONTEXTS + 1;
 var TABLE_BITS = 24;
 var RATE = Array.from({ length: 256 }, (_, n) => Math.floor(131072 / (2 * n + 3)));
-var MANTISSA = [32768, 35734, 38968, 42495, 46341, 50535, 55109, 60097];
-var value = (k) => Math.floor(MANTISSA[k & 7] * 2 ** (k >> 3) / 32768);
-var CODED = ["fast", "weight", "slowWeight", "slowScale", "slowLimit", "rate", "decay", "minRate"];
-var DEFAULTS = {
-  fast: 56,
-  weight: 120,
-  slowWeight: 104,
-  slowScale: 40,
-  slowLimit: 64,
-  rate: 136,
-  decay: 48,
-  minRate: 120,
-  learn: 11,
-  apmRate: 6,
-  apmWeight: 2
-};
-function header(code, given) {
-  const put = (v, bits) => {
-    let r = 0;
-    for (let i = bits - 1; i >= 0; i--)
-      r = r * 2 + code(v >> i & 1, 32768);
-    return r;
-  };
-  if (!put(given ? 1 : 0, 1))
-    return DEFAULTS;
-  const p = {};
-  for (const k of CODED)
-    p[k] = put(given ? given[k] : 0, 8);
-  p.learn = put(given ? given.learn : 0, 4);
-  p.apmRate = put(given ? given.apmRate : 0, 4);
-  p.apmWeight = put(given ? given.apmWeight : 0, 2);
-  return p;
-}
+var FAST = 128;
+var WEIGHT = 27554;
+var SLOW_WEIGHT = 50535;
+var SLOW_SCALE = 64;
+var SLOW_LIMIT = 20;
+var RATE0 = 262144;
+var DECAY = 64;
+var MIN_RATE = 8933;
+var LEARN = 11;
+var APM_RATE = 8;
+var APM_WEIGHT = 3;
 var Model = class {
-  constructor(p) {
+  constructor() {
     this.check = new Uint8Array(1 << TABLE_BITS);
     this.fast = new Int16Array(1 << TABLE_BITS);
     this.fastN = new Uint8Array(1 << TABLE_BITS);
@@ -458,17 +436,6 @@ var Model = class {
     this.history = new Int32Array(8);
     this.count = 0;
     this.ctx = new Uint32Array(CONTEXTS);
-    this.fastMax = value(p.fast);
-    this.w0 = value(p.weight);
-    this.w0slow = value(p.slowWeight);
-    this.slowScale = value(p.slowScale);
-    this.slowLimit = Math.min(value(p.slowLimit), 255);
-    this.rate = value(p.rate);
-    this.decay = value(p.decay);
-    this.minRate = value(p.minRate);
-    this.learnShift = p.learn;
-    this.apmRate = p.apmRate;
-    this.apmWeight = p.apmWeight;
   }
   record(o) {
     this.history[this.count++ & 7] = o;
@@ -500,7 +467,7 @@ var Model = class {
         this.slowN[ix] = 0;
       }
       slots.push(ix);
-      x.push(this.fast[ix], this.slowN[ix] ? STRETCH[this.slow[ix]] * this.slowScale >> 8 : 0);
+      x.push(this.fast[ix], this.slowN[ix] ? STRETCH[this.slow[ix]] * SLOW_SCALE >> 8 : 0);
     }
     x.push(256);
     const d1 = this.mix(this.w1, this.w1Set, ti, x), d2 = this.mix(this.w2, this.w2Set, ti, x);
@@ -513,23 +480,23 @@ var Model = class {
     }
     const pos = dm + 3072, ai = a + (pos >> 8), wf = pos & 255;
     const pa = this.apm[ai] * (256 - wf) + this.apm[ai + 1] * wf >> 8;
-    let p = pm * (4 - this.apmWeight) + pa * this.apmWeight >> 2;
+    let p = pm * (4 - APM_WEIGHT) + pa * APM_WEIGHT >> 2;
     p = p < 1 ? 1 : p > 65535 ? 65535 : p;
     const r = code(bit, p);
     const uses = this.w1Uses[ti];
     if (uses < 65535)
       this.w1Uses[ti]++;
-    const rate = Math.max(Math.floor(this.rate * this.decay / (this.decay + uses)), this.minRate);
+    const rate = Math.max(Math.floor(RATE0 * DECAY / (DECAY + uses)), MIN_RATE);
     this.learn(this.w1, ti, x, (r << 16) - squash(d1), rate);
     this.learn(this.w2, ti, x, (r << 16) - squash(d2), 65536);
-    this.apm[ai] += ((r << 16) - this.apm[ai]) * (256 - wf) >> 8 + this.apmRate;
-    this.apm[ai + 1] += ((r << 16) - this.apm[ai + 1]) * wf >> 8 + this.apmRate;
+    this.apm[ai] += ((r << 16) - this.apm[ai]) * (256 - wf) >> 8 + APM_RATE;
+    this.apm[ai + 1] += ((r << 16) - this.apm[ai + 1]) * wf >> 8 + APM_RATE;
     for (const ix of slots) {
-      this.fast[ix] += (r ? this.fastMax : -this.fastMax) - this.fast[ix] >> this.fastN[ix];
+      this.fast[ix] += (r ? FAST : -FAST) - this.fast[ix] >> this.fastN[ix];
       if (this.fastN[ix] < 2)
         this.fastN[ix]++;
       this.slow[ix] += Math.floor(((r << 16) - this.slow[ix]) * RATE[this.slowN[ix]] / 65536);
-      if (this.slowN[ix] < this.slowLimit)
+      if (this.slowN[ix] < SLOW_LIMIT)
         this.slowN[ix]++;
     }
     return r;
@@ -539,7 +506,7 @@ var Model = class {
     if (!initialized[set]) {
       initialized[set] = 1;
       for (let i = 0; i < INPUTS; i++)
-        w[o + i] = i === INPUTS - 1 ? 0 : i & 1 ? this.w0slow : this.w0;
+        w[o + i] = i === INPUTS - 1 ? 0 : i & 1 ? SLOW_WEIGHT : WEIGHT;
     }
     let dot = 0;
     for (let i = 0; i < INPUTS; i++)
@@ -547,7 +514,7 @@ var Model = class {
     return clamp(Math.floor(dot / 65536));
   }
   learn(w, set, x, err, rate) {
-    const o = set * INPUTS, round = 2 ** (this.learnShift - 1), scale = 2 ** this.learnShift;
+    const o = set * INPUTS, round = 2 ** (LEARN - 1), scale = 2 ** LEARN;
     for (let i = 0; i < INPUTS; i++)
       w[o + i] += Math.floor((Math.trunc(x[i] * err * rate / 65536) + round) / scale);
   }
@@ -580,8 +547,8 @@ var Decoder = class {
     return bit;
   }
 };
-function walk(code, known, params) {
-  const model = new Model(header(code, params));
+function walk(code, known) {
+  const model = new Model();
   const nodes = [[0, 0]];
   const token = [0], args = [0];
   const written = /* @__PURE__ */ new Map();
@@ -1086,7 +1053,7 @@ function environment(e, text, options = {}) {
         return env[symbol];
       throw new Error(`${context}unbound symbol: ${symbol}`);
     };
-    let value2;
+    let value;
     let line_number = 0;
     for (const line of text2.split(/\r?\n/)) {
       line_number++;
@@ -1097,10 +1064,10 @@ function environment(e, text, options = {}) {
       else if (words.length === 2)
         scope[words[0]] = get2(words[1]);
       else if (words[0])
-        value2 = get2(words[0]);
+        value = get2(words[0]);
     }
     context = "";
-    return value2;
+    return value;
   };
   read2(text, env);
   const get = (symbol) => {
@@ -1109,10 +1076,10 @@ function environment(e, text, options = {}) {
     throw new Error(`unbound symbol: ${symbol}`);
   };
   get.reduce = (text2) => {
-    const value2 = read2(text2, /* @__PURE__ */ Object.create(null));
-    if (value2 === void 0)
+    const value = read2(text2, /* @__PURE__ */ Object.create(null));
+    if (value === void 0)
       throw new Error("dag representation was not terminated by a value");
-    return value2;
+    return value;
   };
   return get;
 }
@@ -1393,7 +1360,7 @@ function fingerprint(text, outer) {
       throw new Error(`unbound symbol: ${name}`);
     return own;
   };
-  let value2;
+  let value;
   for (const line of text.split(/\r?\n/)) {
     const words = line.split(" ").filter(Boolean);
     if (words.length === 3)
@@ -1401,16 +1368,16 @@ function fingerprint(text, outer) {
     else if (words.length === 2)
       fingerprints.set(words[0], resolve2(words[1]));
     else if (words.length === 1)
-      value2 = resolve2(words[0]);
+      value = resolve2(words[0]);
   }
-  return { fingerprints, value: value2 };
+  return { fingerprints, value };
 }
 
 // src/runner/native.mjs
 var SOURCE = "implementation/cpp/dag-machine/runner.cpp";
 function once(f) {
-  let value2;
-  return () => value2 === void 0 ? value2 = f() : value2;
+  let value;
+  return () => value === void 0 ? value = f() : value;
 }
 var scratch = once(() => {
   const directory = (0, import_fs2.mkdtempSync)((0, import_path2.join)((0, import_os.tmpdir)(), "tree-calculus-"));
@@ -1737,17 +1704,17 @@ function parse_args(argv) {
   const options = { symbols: [], format: "term", as_written: false };
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i];
-    const value2 = () => i + 1 < argv.length ? argv[++i] : raise(`${arg} needs a value`);
+    const value = () => i + 1 < argv.length ? argv[++i] : raise(`${arg} needs a value`);
     if (arg === "--prefix")
-      options.prefix = value2();
+      options.prefix = value();
     else if (arg === "--symbol")
-      options.symbols.push(value2());
+      options.symbols.push(value());
     else if (arg === "--matching")
-      options.matching = value2();
+      options.matching = value();
     else if (arg === "--except")
-      options.except = value2();
+      options.except = value();
     else if (arg === "--format")
-      options.format = value2();
+      options.format = value();
     else if (arg === "--as-written")
       options.as_written = true;
     else if (arg.startsWith("--"))
@@ -1798,8 +1765,8 @@ function run(command, files, options) {
       const text = read_input(files);
       const origin = files.length && files[0] !== "-" ? files[0] : "";
       const format = formatters[options.format] ?? raise(`unrecognized format ${options.format}`);
-      const value2 = environment3(lazy_stacks_default, text, { origin })(options.symbols.at(-1) ?? last_symbol(text));
-      const out = format.to(value2);
+      const value = environment3(lazy_stacks_default, text, { origin })(options.symbols.at(-1) ?? last_symbol(text));
+      const out = format.to(value);
       return options.format === "buffer" ? out : new Uint8Array([...out, 10]);
     }
     case "interface": {
