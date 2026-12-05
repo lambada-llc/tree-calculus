@@ -21,6 +21,9 @@ so `DropJet.reaches skipLine_check` makes `DropJet skipLine [newline]` a `J` of 
   `memo_put` when that frame pops is `put`; an overwrite, `MEMO_MIN_STEPS` and a collection's
   filter are `forget`; a `reduce` without a lookup is `step`. `skip_line` recording the jet's
   answer for the frame `recall` pushed is `put`.
+- Specialization, when a caller turns it on (`set_specialize`, off by default): a template's code
+  is what `sapply` derived from `apply`'s own rules, each rule it unfolded one `step` would take
+  on every instance of its variables, and each call one it left to `apply`.
 - Hash-consing is exact: equal indices iff equal trees.
 - The collector frees only unreachable nodes, moves none, and drops every memo entry on a freed
   one.

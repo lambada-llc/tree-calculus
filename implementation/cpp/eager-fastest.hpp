@@ -427,7 +427,11 @@ private:
   // APPLY_TO is 0 so that an APPLY_TO frame's whole second word is 0, and
   // the result-only tags are the ones with FORK_WITH's bit, so that one bit
   // of the word tells them from the rest.
-  enum FrameTag : uint32_t { APPLY_TO, COMPUTE_AND_APPLY, MEMOIZE, CALL, DONE, FORK_WITH = 8, STEM, RETURN, FORK_RIGHT };
+  //   TEMPLATE:
+  //     when it lands r, a running template (see specialization) takes r into
+  //     the register its call names and goes on. Its arguments are 0: what it
+  //     needs is the template's activation, on a stack of its own.
+  enum FrameTag : uint32_t { APPLY_TO, COMPUTE_AND_APPLY, MEMOIZE, CALL, DONE, TEMPLATE, FORK_WITH = 8, STEM, RETURN, FORK_RIGHT };
 
   // A frame is two 8-byte words, written whole and read back whole, because
   // it is usually popped within a few instructions of being pushed: a load
@@ -506,6 +510,7 @@ public:
   struct Stats {
     uint64_t steps = 0, memo_hits = 0, memo_puts = 0, gcs = 0, gc_marked = 0;
     uint64_t jets = 0, skipped = 0; // jets taken, and list elements they skipped
+    uint64_t tpl_built = 0, tpl_runs = 0, tpl_calls = 0; // templates built, run, and the calls they made
   };
   Stats stats_counters;
 
@@ -1683,6 +1688,7 @@ public:
     munmap(_marks, ARENA_NODES / 8);
     munmap(_memo, MAX_MEMO * sizeof(Memo));
     munmap(_frames, MAX_FRAMES * sizeof(Frame));
+    munmap(_tregs, MAX_TREGS * sizeof(Tree));
   }
 
   /** Give the stack's pages back, once no reduction is left on it. */
@@ -1698,6 +1704,16 @@ public:
     advise_huge(_arena, ARENA_BYTES);
     advise_huge(_groups, MAX_GROUPS * sizeof(Group));
     advise_huge(_memo, MAX_MEMO * sizeof(Memo));
+  }
+
+  /** Whether apply() runs the functions it applies most from templates (see
+   * specialization), off by default, and how: a function becomes one once it
+   * has been applied `hot` times, unfolding at most `budget` rules and
+   * telling its argument's shape apart at most `leaves` ways. Clears what
+   * templates there are. */
+  void set_specialize(bool on, uint32_t hot = 1000, uint32_t budget = 2000, uint32_t leaves = 256) {
+    _spec = on; _spec_hot = hot; _spec_budget = budget; _spec_leaves = leaves;
+    drop_templates();
   }
 
   /** Whether apply() takes jets, on by default. Off, their trees are not even
@@ -1716,6 +1732,9 @@ public:
     zero_lines(_young, (head + 63) & ~size_t(63));
     _top = _frames;
     release_frames();
+    _treg_top = 0;
+    _acts.clear();
+    drop_templates();
     _roots.clear();
     _grey.clear();
     _grey.shrink_to_fit();
@@ -1780,6 +1799,9 @@ public:
       mark(f->arg2());
     }
     if constexpr (JETS) mark(_skip_line), mark(_newline);
+    for (size_t i = 0; i < _treg_top; ++i) mark(_tregs[i]);
+    for (const Ins &in : _tcode) { if (in.a & CONST_BIT) mark(in.a & ~CONST_BIT); if (in.b & CONST_BIT) mark(in.b & ~CONST_BIT); }
+    for (TSlot &s : _tslots) { if (s.st <= -2 && s.gen == _tgen) mark(s.a); else s = TSlot{0, 0, 0}; }
     // Between mark and sweep is the one moment liveness is written down, which
     // is what lets the memo be filtered rather than dropped: nothing moves, so
     // an entry whose operands and result all survived still says exactly what
@@ -1949,6 +1971,240 @@ public:
    * into runner.cpp's parse_dag_into, it reloads the arena and the stack on
    * every step.
    */
+
+  // ---- specialization (set_specialize, off by default)
+  //
+  // A program that applies the same few function trees millions of times
+  // spends most of its steps on rules that only the function decides: the
+  // combinators a compiler leaves behind pass an argument down to where it is
+  // used, and which rule each takes is read off the function, never off the
+  // argument. The memo cannot help — the argument is new each time — but
+  // those rules come out the same every time, so they can be taken once.
+  //
+  // A function `a` applied `hot` times gets a template: apply(a, x) run by
+  // the rules on a variable x (sapply), the rule that reads x's shape
+  // splitting the run into the three shapes x can have (and the parts of x
+  // into variables of their own), a rule whose function is not known — a
+  // variable, or the answer of such a rule — left as a call. What comes out
+  // is, for each shape of x the rules looked at, straight-line code: build
+  // these nodes, make these calls of apply(), answer this. Running it is
+  // reading x's shape and running that code, the calls through the step loop
+  // as any other step, under a TEMPLATE frame that takes each answer into a
+  // register and goes on.
+  //
+  // So a template answers what the rules do, rule for rule: every
+  // application the rules would reduce, it either reduced at build time on
+  // values that stand for any argument, or calls. None is dropped, so one
+  // that does not terminate still does not. What it changes is how many steps
+  // count: the rules taken when the template was built are not taken again.
+  // A run unfolds at most `budget` rules before what is left becomes a call,
+  // and tells x's shape apart at most `leaves` ways; it always takes its first
+  // rule, so that a template never answers apply(a, x) with a call of itself.
+  //
+  // Templates are kept until the top-level reduction they were built in is
+  // over, their trees roots until then (mark_all), and the registers of the
+  // ones running are roots too.
+  //
+  // On the tree-calculus Cosmic Call entry (a context-mixing decoder of a
+  // 2,921-row bitmap; slices of a few rows, the output compared byte for
+  // byte), 4.4-6.2x faster at hot 1000, budget 2000, leaves 256: a template
+  // per a few hundred trees, a seventh of the steps. On forest's build, whose
+  // reductions are short, it makes no difference either way, which is why it
+  // is not on by default: nor is the steps count it reports the rules' any
+  // more.
+  uint32_t _spec_hot = 1000, _spec_budget = 2000, _spec_leaves = 256;
+  bool _spec = false;
+  enum : uint8_t { SC, SV, SS, SF, SR };            // builder values: const, var, stem, fork, residual result
+  struct SN { uint8_t k; uint32_t a, b; };
+  // Template code: registers hold trees; an operand with the top bit set is the tree itself.
+  enum : uint8_t { I_STEM, I_FORK, I_CALL, I_RET };
+  struct Ins { uint8_t op; uint32_t dst, a, b; };
+  static constexpr uint32_t CONST_BIT = 0x80000000u;
+  struct TCase { uint32_t var, nv; int32_t next[3]; }; // next >= 0: case; < 0: code at ~next
+  struct TInfo { int32_t root; uint32_t nregs; };
+  struct Act { uint32_t pc, dst, base; };
+  std::vector<Ins> _tcode;
+  std::vector<TCase> _tcases;
+  std::vector<TInfo> _tinfo;
+  static constexpr size_t MAX_TREGS = size_t(1) << 30;
+  Tree *const _tregs = static_cast<Tree *>(map_pages(MAX_TREGS * sizeof(Tree))); // registers of running templates: roots
+  size_t _treg_top = 0;
+  std::vector<Act> _acts;
+  // st > 0: applications counted; <= -2: template -2 - st. A slot of another generation is empty,
+  // which is what lets every top-level reduction drop the templates without touching the table.
+  struct TSlot { Tree a; int32_t st; uint32_t gen; };
+  uint32_t _tgen = 1;
+  static constexpr size_t TSLOTS = size_t(1) << 20;
+  std::vector<TSlot> _tslots = std::vector<TSlot>(TSLOTS, TSlot{0, 0, 0});
+  // the builder
+  std::vector<SN> _bv; std::vector<int32_t> _bsub; std::vector<std::pair<uint32_t, uint32_t>> _bcalls;
+  // The constants a run has made a value of, so that each is one: a table that a new run
+  // empties by its generation (a cleared map walks all of its buckets).
+  struct BConst { Tree t; uint32_t gen, v; };
+  std::vector<BConst> _bconst = std::vector<BConst>(4096, BConst{0, 0, 0});
+  uint32_t _bgen = 0;
+  uint32_t _bsteps = 0, _bleaves = 0, _bregs = 0;
+  struct Split { uint32_t var; };
+  struct Sub { uint32_t var; int shape; uint32_t nv; };
+  std::vector<Sub> _bsubs;
+
+  uint32_t bnew(uint8_t k, uint32_t a, uint32_t b = 0) { _bv.push_back(SN{k, a, b}); return uint32_t(_bv.size() - 1); }
+  uint32_t bconst(Tree t) {
+    BConst &c = _bconst[(t * 0x9E3779B1u) >> 20];
+    if (c.gen != _bgen || c.t != t) c = BConst{t, _bgen, bnew(SC, t)};
+    return c.v;
+  }
+  uint32_t bres(uint32_t x) { while (_bv[x].k == SV && _bsub[_bv[x].a] >= 0) x = uint32_t(_bsub[_bv[x].a]); return x; }
+  /** One level of x: 0 leaf, 1 stem c1, 2 fork c1 c2, 3 the variable c1, 4 a residual result. */
+  int bview(uint32_t x, uint32_t &c1, uint32_t &c2) {
+    x = bres(x);
+    const SN n = _bv[x];
+    switch (n.k) {
+      case SC: {
+        if (n.a == 1) return 0;
+        const Node nd = _arena[n.a];
+        c1 = bconst(nd.u);
+        if (!nd.v) return 1;
+        c2 = bconst(nd.v);
+        return 2;
+      }
+      case SS: c1 = n.a; return 1;
+      case SF: c1 = n.a; c2 = n.b; return 2;
+      case SV: c1 = n.a; return 3;
+      default: return 4;
+    }
+  }
+  uint32_t bresid(uint32_t f, uint32_t x) { _bcalls.push_back({f, x}); return bnew(SR, uint32_t(_bcalls.size() - 1)); }
+  /** apply(f, x) by the rules apply() takes, on values that may hold variables. */
+  uint32_t sapply(uint32_t f, uint32_t x) {
+    // The first rule is always taken, so that a template makes progress: one
+    // that answered apply(a, b) with a call of apply(a, b) would never return.
+    const bool first = _bsteps++ == 0;
+    if (_bsteps > _spec_budget && !first) return bresid(f, x);
+    uint32_t f1 = 0, f2 = 0;
+    const int vf = bview(f, f1, f2);
+    if (vf == 0) return bnew(SS, x);
+    if (vf == 1) return bnew(SF, f1, x);
+    if (vf != 2) return bresid(f, x);
+    uint32_t u1 = 0, u2 = 0;
+    const int vu = bview(f1, u1, u2);
+    if (vu == 0) return f2;
+    if (vu == 1) { const uint32_t r1 = sapply(f2, x); const uint32_t r2 = sapply(u1, x); return sapply(r2, r1); }
+    if (vu != 2) return bresid(f, x);
+    uint32_t x1 = 0, x2 = 0;
+    const int vx = bview(x, x1, x2);
+    if (vx == 3) { if (first || _bleaves + 2 <= _spec_leaves) throw Split{x1}; return bresid(f, x); }
+    if (vx == 4) return bresid(f, x);
+    if (vx == 0) return u1;
+    if (vx == 1) return sapply(u2, x1);
+    return sapply(sapply(f2, x1), x2);
+  }
+  /** The operand that holds builder value x, emitting the code that builds it. */
+  uint32_t bop(uint32_t x, std::unordered_map<uint32_t, uint32_t> &done, const std::vector<uint32_t> &resreg) {
+    x = bres(x);
+    if (auto it = done.find(x); it != done.end()) return it->second;
+    const SN n = _bv[x];
+    uint32_t o;
+    switch (n.k) {
+      case SC: o = n.a | CONST_BIT; break;
+      case SV: o = n.a; break;
+      case SR: o = resreg[n.a]; break;
+      case SS: { const uint32_t a = bop(n.a, done, resreg); o = _bregs++; _tcode.push_back(Ins{I_STEM, o, a, 0}); break; }
+      default: { const uint32_t a = bop(n.a, done, resreg), b = bop(n.b, done, resreg); o = _bregs++; _tcode.push_back(Ins{I_FORK, o, a, b}); }
+    }
+    return done[x] = o;
+  }
+  int32_t brun(Tree a, uint32_t nv) {
+    _bv.clear(); _bcalls.clear(); ++_bgen; _bsteps = 0;
+    _bsub.assign(nv + 3, -1);
+    bnew(SV, 0); // the argument, value 0
+    for (const Sub &s : _bsubs) {
+      uint32_t node;
+      if (s.shape == 0) node = bconst(1);
+      else if (s.shape == 1) node = bnew(SS, bnew(SV, s.nv));
+      else { const uint32_t l = bnew(SV, s.nv), r = bnew(SV, s.nv + 1); node = bnew(SF, l, r); }
+      _bsub[s.var] = int32_t(node);
+    }
+    try {
+      const uint32_t r = sapply(bconst(a), 0);
+      const int32_t at = int32_t(_tcode.size());
+      std::unordered_map<uint32_t, uint32_t> done;
+      std::vector<uint32_t> resreg(_bcalls.size());
+      _bregs = std::max(_bregs, nv);
+      uint32_t regs = nv;
+      std::swap(regs, _bregs); // this leaf's temporaries start past its variables
+      for (size_t k = 0; k < _bcalls.size(); ++k) {
+        const uint32_t f = bop(_bcalls[k].first, done, resreg), y = bop(_bcalls[k].second, done, resreg);
+        resreg[k] = _bregs++;
+        _tcode.push_back(Ins{I_CALL, resreg[k], f, y});
+      }
+      _tcode.push_back(Ins{I_RET, 0, bop(r, done, resreg), 0});
+      std::swap(regs, _bregs);
+      _bregs = std::max(_bregs, regs);
+      return ~at;
+    } catch (Split s) {
+      _bleaves += 2;
+      const uint32_t ci = uint32_t(_tcases.size());
+      _tcases.push_back(TCase{s.var, nv, {0, 0, 0}});
+      int32_t nx[3];
+      for (int c = 0; c < 3; ++c) {
+        _bsubs.push_back(Sub{s.var, c, nv});
+        nx[c] = brun(a, nv + uint32_t(c));
+        _bsubs.pop_back();
+      }
+      for (int c = 0; c < 3; ++c) _tcases[ci].next[c] = nx[c];
+      return int32_t(ci);
+    }
+  }
+  /** Build the template for a. */
+  int32_t build_template(Tree a) {
+    _bsubs.clear(); _bleaves = 1; _bregs = 1;
+    const int32_t root = brun(a, 1);
+    _tinfo.push_back(TInfo{root, _bregs});
+    ++stats_counters.tpl_built;
+    return int32_t(_tinfo.size() - 1);
+  }
+  void drop_templates() {
+    _tcode.clear(); _tcases.clear(); _tinfo.clear();
+    ++_tgen;
+  }
+  static size_t tslot_home(Tree a) { return (a * 0x9E3779B1u) >> 12; }
+  /** The template for a (>= 0), or -1, counting the application. */
+  [[gnu::always_inline]] int32_t template_for(Tree a) {
+    TSlot &s = _tslots[tslot_home(a)];
+    if (EAGER_LIKELY(s.a == a && s.gen == _tgen)) {
+      if (s.st < 0) return s.st <= -2 ? -2 - s.st : -1;
+      if (++s.st < int32_t(_spec_hot)) return -1;
+      const int32_t t = build_template(a);
+      s.st = -2 - t;
+      return t;
+    }
+    if (s.st <= -2 && s.gen == _tgen) return -1; // the slot keeps the template it has
+    s = TSlot{a, 1, _tgen};
+    return -1;
+  }
+  [[gnu::always_inline]] static Tree treg(const Tree *regs, uint32_t o) { return o & CONST_BIT ? o & ~CONST_BIT : regs[o]; }
+  /** Start template t on b: select its code by b's shape, registers pushed. */
+  [[gnu::always_inline]] void tstart(int32_t t, Tree b) {
+    const TInfo &ti = _tinfo[t];
+    const size_t base = _treg_top;
+    if (EAGER_UNLIKELY(base + ti.nregs > MAX_TREGS)) out_of_memory("the stack");
+    _treg_top += ti.nregs;
+    Tree *regs = _tregs + base;
+    // Every register is a root (mark_all), so none may hold what an earlier run left there.
+    std::memset(regs, 0, ti.nregs * sizeof(Tree));
+    regs[0] = b;
+    int32_t c = ti.root;
+    while (c >= 0) {
+      const TCase &k = _tcases[c];
+      const Tree v = regs[k.var];
+      if (v == 1) c = k.next[0];
+      else { const Node n = _arena[v]; regs[k.nv] = n.u; if (!n.v) c = k.next[1]; else { regs[k.nv + 1] = n.v; c = k.next[2]; } }
+    }
+    ++stats_counters.tpl_runs;
+    _acts.push_back(Act{uint32_t(~c), 0, uint32_t(base)});
+  }
+public:
   [[gnu::noinline, gnu::no_stack_protector]] Tree apply(Tree a_, Tree b_) {
     // The operands as 64-bit locals: an index that is known to be zero-
     // extended is an addressing mode's index register as it is, where a
@@ -1962,10 +2218,14 @@ public:
     Frame *const base = _top;
     Frame *top = base;
     Frame *const limit = _frame_limit;
-    if (base == _frames) _collections = 0; // a top-level reduction begins
+    if (base == _frames) { // a top-level reduction begins
+      _collections = 0;
+      if (!_tinfo.empty()) drop_templates();
+    }
     uint64_t steps = stats_counters.steps * STEP;
     Node *const arena = _arena; // never remapped while a reduction runs
     Tree result;
+    const size_t acts0 = _acts.size(), tregs0 = _treg_top;
 
     try {
       push(top, limit, Frame(DONE, 0)); // popped last: see dispatch
@@ -2004,6 +2264,7 @@ public:
         const uint64_t un = node_word(arena, left(an));
         if (EAGER_LIKELY(!right(un))) { // apply(△(△u')y, b) = apply(apply(u', b), apply(y, b))
           if (const Tree hit = recall(Tree(a), Tree(b), top, limit, uint32_t(steps))) { result = hit; goto dispatch; }
+          if (_spec) if (const int32_t t = template_for(Tree(a)); t >= 0) { tstart(t, Tree(b)); goto tpl_next; }
           // A K-absorber u' answers apply(u', b) without looking at b, so that
           // step is skipped. apply(y, b) is still reduced, as rule (2) says:
           // peek.hpp's S K peek drops it, and with it a reduction that might
@@ -2038,6 +2299,7 @@ public:
         const uint64_t bn = node_word(arena, b);
         if (!right(bn)) {                                //   b = △d: apply(x, d)
           if (const Tree hit = recall(Tree(a), Tree(b), top, limit, uint32_t(steps))) { result = hit; goto dispatch; }
+          if (_spec) if (const int32_t t = template_for(Tree(a)); t >= 0) { tstart(t, Tree(b)); goto tpl_next; }
           a = right(un);
           b = left(bn);
           goto reduce;
@@ -2045,6 +2307,7 @@ public:
         {                                                //   b = △de: apply(apply(y, d), e)
           if (const Tree hit = recall(Tree(a), Tree(b), top, limit, uint32_t(steps))) { result = hit; goto dispatch; }
           // After the memo, so that the jet never makes slower what it answers.
+          if (!(JETS && a == _skip_line)) if (_spec) if (const int32_t t = template_for(Tree(a)); t >= 0) { tstart(t, Tree(b)); goto tpl_next; }
           if (JETS && EAGER_UNLIKELY(a == _skip_line)) {
             Tree xs = Tree(b);
             result = skip_line(xs, top);
@@ -2059,6 +2322,28 @@ public:
         }
       }
 
+      goto dispatch;
+    tpl_next: {
+        Act &ac = _acts.back();
+        Tree *regs = _tregs + ac.base;
+        for (const Ins *in = &_tcode[ac.pc];; ++in) {
+          if (in->op == I_FORK) { const Tree l = treg(regs, in->a), r = treg(regs, in->b); regs[in->dst] = intern(l, r); continue; }
+          if (in->op == I_CALL) {
+            a = treg(regs, in->a);
+            b = treg(regs, in->b);
+            ac.pc = uint32_t(in - _tcode.data()) + 1;
+            ac.dst = in->dst;
+            ++stats_counters.tpl_calls;
+            push(top, limit, Frame(TEMPLATE, 0));
+            goto reduce;
+          }
+          if (in->op == I_STEM) { regs[in->dst] = intern(treg(regs, in->a), 0); continue; }
+          result = treg(regs, in->a); // I_RET
+          break;
+        }
+        _treg_top = ac.base;
+        _acts.pop_back();
+      }
     dispatch: // ---- feed the result to the pending continuation ----
       // The frames below `base` belong to an apply() further out; this one is
       // done when it pops the DONE frame it pushed on entry, so no pop compares
@@ -2123,6 +2408,11 @@ public:
           b = result;
           goto reduce;
         }
+        if (f.hi == TEMPLATE) {
+          const Act &ac = _acts.back();
+          _tregs[ac.base + ac.dst] = result;
+          goto tpl_next;
+        }
         break; // DONE: top is back at base
       }
       _top = base;
@@ -2135,6 +2425,7 @@ public:
       // of the limit.
       stats_counters.steps = steps / STEP;
       _top = base;
+      _acts.resize(acts0); _treg_top = tregs0;
       if (base == _frames) release_frames();
       throw;
     }

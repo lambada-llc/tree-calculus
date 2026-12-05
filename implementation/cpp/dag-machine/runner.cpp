@@ -606,7 +606,7 @@ static int run_server() {
       const auto& now = g_e.stats_counters;
       std::fprintf(stderr,
           "runner-stats: %8.1fms steps=%llu hits=%llu puts=%llu gcs=%llu marked=%llu "
-          "jets=%llu skipped=%llu arena=%zu | %s\n",
+          "jets=%llu skipped=%llu templates=%llu runs=%llu calls=%llu arena=%zu | %s\n",
           ms,
           (unsigned long long)(now.steps - before.steps),
           (unsigned long long)(now.memo_hits - before.memo_hits),
@@ -615,6 +615,8 @@ static int run_server() {
           (unsigned long long)(now.gc_marked - before.gc_marked),
           (unsigned long long)(now.jets - before.jets),
           (unsigned long long)(now.skipped - before.skipped),
+          (unsigned long long)(now.tpl_built - before.tpl_built),
+          (unsigned long long)(now.tpl_runs - before.tpl_runs), (unsigned long long)(now.tpl_calls - before.tpl_calls),
           g_e.allocated(), what.c_str());
 #else
       std::fprintf(stderr, "runner-stats: %8.1fms arena=%zu | %s\n",
@@ -717,6 +719,13 @@ static void* worker_main(void* p) {
 #ifdef RUNNER_EAGER
   // RUNNER_JETS=0: reduce what a jet would answer (see test-runner.sh).
   if (const char* jets = std::getenv("RUNNER_JETS")) g_e.set_jets(std::strcmp(jets, "0") != 0);
+  // RUNNER_SPECIALIZE=1, or =hot,budget,leaves: run the functions applied
+  // most from templates (see runner.md).
+  if (const char* v = std::getenv("RUNNER_SPECIALIZE"); v && std::strcmp(v, "0") != 0) {
+    unsigned hot = 1000, budget = 2000, leaves = 256;
+    if (std::strchr(v, ',')) std::sscanf(v, "%u,%u,%u", &hot, &budget, &leaves);
+    g_e.set_specialize(true, hot, budget, leaves);
+  }
   // RUNNER_RSS_LIMIT_MB: fail a request that would take the runner past it,
   // rather than the machine (see runner.md). Unset or 0, no limit.
   if (const char* mb = std::getenv("RUNNER_RSS_LIMIT_MB")) g_e.set_limit(std::strtoull(mb, nullptr, 10));
