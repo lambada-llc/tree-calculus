@@ -1808,8 +1808,7 @@ public:
     }
     if constexpr (JETS) mark(_skip_line), mark(_newline);
     for (size_t i = 0; i < _treg_top; ++i) mark(_tregs[i]);
-    for (const Ins &in : _tcode) { if (in.a & CONST_BIT) mark(in.a & ~CONST_BIT); if (in.b & CONST_BIT) mark(in.b & ~CONST_BIT); }
-    for (TSlot &s : _tslots) { if (s.st <= -2 && s.gen == _tgen) mark(s.a); else s = TSlot{0, 0, 0}; }
+    mark_templates();
     // Between mark and sweep is the one moment liveness is written down, which
     // is what lets the memo be filtered rather than dropped: nothing moves, so
     // an entry whose operands and result all survived still says exactly what
@@ -2009,9 +2008,9 @@ public:
   // and tells x's shape apart at most `leaves` ways; it always takes its first
   // rule, so that a template never answers apply(a, x) with a call of itself.
   //
-  // Templates are kept until the top-level reduction they were built in is
-  // over, their trees roots until then (mark_all), and the registers of the
-  // ones running are roots too.
+  // Templates go when the top-level reduction they were built in is over, or
+  // sooner, at a collection, once nothing else holds their function
+  // (mark_templates); the registers of the ones running are roots.
   //
   // On the tree-calculus Cosmic Call entry (a context-mixing decoder of a
   // 2,921-row bitmap; slices of a few rows, the output compared byte for
@@ -2029,8 +2028,8 @@ public:
   struct Ins { uint8_t op; uint32_t dst, a, b; };
   static constexpr uint32_t CONST_BIT = 0x80000000u;
   struct TCase { uint32_t var, nv; int32_t next[3]; }; // next >= 0: case; < 0: code at ~next
-  struct TInfo { int32_t root; uint32_t nregs; };
-  struct Act { uint32_t pc, dst, base; };
+  struct TInfo { int32_t root; uint32_t nregs, lo, hi, marked; }; // code at [lo, hi); constants marked in collection `marked`
+  struct Act { uint32_t pc, dst, base, t; };
   std::vector<Ins> _tcode;
   std::vector<TCase> _tcases;
   std::vector<TInfo> _tinfo;
@@ -2042,6 +2041,7 @@ public:
   // which is what lets every top-level reduction drop the templates without touching the table.
   struct TSlot { Tree a; int32_t st; uint32_t gen; };
   uint32_t _tgen = 1;
+  uint32_t _collections_total = 0; // collections ever, telling one's mark_templates from the next
   static constexpr size_t TSLOTS = size_t(1) << 20;
   std::vector<TSlot> _tslots = std::vector<TSlot>(TSLOTS, TSlot{0, 0, 0});
   // the builder
@@ -2167,10 +2167,44 @@ public:
   /** Build the template for a. */
   int32_t build_template(Tree a) {
     _bsubs.clear(); _bleaves = 1; _bregs = 1;
+    const uint32_t lo = uint32_t(_tcode.size());
     const int32_t root = brun(a, 1);
-    _tinfo.push_back(TInfo{root, _bregs});
+    _tinfo.push_back(TInfo{root, _bregs, lo, uint32_t(_tcode.size()), 0});
     ++stats_counters.tpl_built;
     return int32_t(_tinfo.size() - 1);
+  }
+  /** Mark the trees template t's code holds, once a collection. */
+  bool mark_template(uint32_t t) {
+    TInfo &ti = _tinfo[t];
+    if (ti.marked == _collections_total) return false;
+    ti.marked = _collections_total;
+    for (uint32_t i = ti.lo; i < ti.hi; ++i) {
+      const Ins &in = _tcode[i];
+      if (in.a & CONST_BIT) mark(in.a & ~CONST_BIT);
+      if (in.b & CONST_BIT) mark(in.b & ~CONST_BIT);
+    }
+    return true;
+  }
+  /**
+   * A template holds its function weakly: it is kept while something else
+   * holds the function, and goes when nothing does — as a reduction moves on
+   * through new states (a decoder's model after each bit), the templates of
+   * the old ones would otherwise keep every one of them live. Those running
+   * are kept whatever, their registers being roots already. Marking a kept
+   * one's constants can reach another's function, so to a fixed point. The
+   * code of a dropped template stays in _tcode, unreachable, until the
+   * reduction ends.
+   */
+  void mark_templates() {
+    ++_collections_total;
+    for (const Act &ac : _acts) mark_template(ac.t);
+    for (bool more = true; more;) {
+      more = false;
+      for (const TSlot &s : _tslots)
+        if (s.st <= -2 && s.gen == _tgen && marked(s.a)) more |= mark_template(uint32_t(-2 - s.st));
+    }
+    for (TSlot &s : _tslots)
+      if (!(s.st <= -2 && s.gen == _tgen && marked(s.a))) s = TSlot{0, 0, 0};
   }
   void drop_templates() {
     _tcode.clear(); _tcases.clear(); _tinfo.clear();
@@ -2210,7 +2244,7 @@ public:
       else { const Node n = _arena[v]; regs[k.nv] = n.u; if (!n.v) c = k.next[1]; else { regs[k.nv + 1] = n.v; c = k.next[2]; } }
     }
     ++stats_counters.tpl_runs;
-    _acts.push_back(Act{uint32_t(~c), 0, uint32_t(base)});
+    _acts.push_back(Act{uint32_t(~c), 0, uint32_t(base), uint32_t(t)});
   }
 public:
   [[gnu::noinline, gnu::no_stack_protector]] Tree apply(Tree a_, Tree b_) {
