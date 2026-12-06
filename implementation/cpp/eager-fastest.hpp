@@ -1398,7 +1398,15 @@ private:
       return hit;
     }
     ++cold.n;
-    push(top, limit, Frame::memoize(key, steps, h));
+    // A step reached as the tail of one being recorded has that step's
+    // answer, so it is not recorded itself: one MEMOIZE frame per tail chain,
+    // and a loop runs in constant stack. A frame per step made the (a, b) of
+    // every iteration a root until the loop ended: the tree-calculus Cosmic
+    // Call decoder's loop grew a stack 47,000 frames deep in 6 minutes,
+    // holding every state it had passed through, and by its fifth hour about
+    // 40% of its time went to collecting that. What it costs is the entries
+    // of the inner steps, which a later lookup of one of those could have hit.
+    if (top[-1].tag() != MEMOIZE) push(top, limit, Frame::memoize(key, steps, h));
     return 0;
   }
 
@@ -2331,9 +2339,14 @@ public:
           if (in->op == I_CALL) {
             a = treg(regs, in->a);
             b = treg(regs, in->b);
+            ++stats_counters.tpl_calls;
+            if (in[1].op == I_RET && in[1].a == in->dst) { // a tail call: its answer is the template's
+              _treg_top = ac.base;
+              _acts.pop_back();
+              goto reduce;
+            }
             ac.pc = uint32_t(in - _tcode.data()) + 1;
             ac.dst = in->dst;
-            ++stats_counters.tpl_calls;
             push(top, limit, Frame(TEMPLATE, 0));
             goto reduce;
           }
@@ -2389,8 +2402,6 @@ public:
         }
         asm("" : "+r"(f.hi));
         if (f.tag() == MEMOIZE) {
-          // A tail step (`b = △d`) shares its result with the step it became,
-          // so consecutive MEMOIZE frames all record the same normal form.
           // Steps that resolved in a handful of rules are cheaper to redo than
           // to let their entries evict a slower one from the memo.
           if (admitted(f.steps(), steps)) memo_put(f.meta(), f.key(), result);

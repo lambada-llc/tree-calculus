@@ -116,6 +116,21 @@ static uint64_t value(E &e, Tree t) {
   for (Tree b : e.to_list(t)) { if (b != e.leaf()) n += w; w <<= 1; }
   return n;
 }
+// count k acc: acc plus k's length, by a loop whose recursive call is its tail.
+static P counter() {
+  P fix = closed(lam({"f"}, A(lam({"x"}, A(V("f"), lam({"v"}, A(V("x"), V("x"), V("v"))))),
+                       lam({"x"}, A(V("f"), lam({"v"}, A(V("x"), V("x"), V("v"))))))));
+  // inc: least significant bit first; a leaf is 0
+  P inc = closed(A(fix, lam({"inc", "n"},
+              A(triage(cons(one(), leaf()), lam({"_"}, leaf()),
+                       lam({"b", "bs"}, A(triage(lam({"bs"}, cons(one(), V("bs"))), lam({"_", "bs"}, cons(leaf(), A(V("inc"), V("bs")))),
+                                                 lam({"_", "_", "_"}, leaf())),
+                                          V("b"), V("bs")))),
+                V("n")))));
+  return A(fix, lam({"count", "k", "acc"},
+              A(triage(lam({"acc"}, V("acc")), lam({"_", "_"}, leaf()), lam({"_", "ks", "acc"}, A(V("count"), V("ks"), A(inc, V("acc"))))),
+                V("k"), V("acc"))));
+}
 // The answer in e, as the numbers it spells; with `budget`, collecting every `budget` nodes.
 static std::vector<uint64_t> squares(E &e, uint64_t count, size_t budget = 0) {
   std::vector<Tree> ns;
@@ -162,6 +177,25 @@ int main(int argc, char **argv) {
     on.set_specialize(true, 2, 5000, 256);
     const bool same = squares(on, N, size_t(1) << 12) == want;
     check("collecting while templates run", same && on.stats_counters.gcs >= 3);
+  }
+  {
+    // A loop holds only its current state: the steps it has passed through are not roots, so
+    // what a collection finds live stays near the input's size (a frame an iteration held
+    // every count, six times that).
+    const uint64_t K = 20000;
+    for (bool spec : {false, true}) {
+      E e;
+      e.set_specialize(spec);
+      const Tree f = compile(e, counter()), k = e.of_list(std::vector<Tree>(K, e.leaf()));
+      e.roots().push_back(f);
+      e.roots().push_back(k);
+      e.set_budget(size_t(1) << 14);
+      const uint64_t n = value(e, e.apply(e.apply(f, k), e.leaf()));
+      char what[128];
+      std::snprintf(what, sizeof what, "%s, a tail loop runs in constant memory (%zu live of %llu iterations)", spec ? "on" : "off",
+                    e.live(), (unsigned long long)K);
+      check(what, n == K && e.stats_counters.gcs >= 3 && e.live() < 4 * K);
+    }
   }
   return fail ? 1 : 0;
 }
