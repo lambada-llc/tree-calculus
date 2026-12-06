@@ -8,6 +8,9 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
+#include <fstream>
+#include <map>
+#include <functional>
 #include <sys/mman.h>
 #ifdef __SSE2__
 #include <emmintrin.h>
@@ -506,6 +509,7 @@ public:
   struct Stats {
     uint64_t steps = 0, memo_hits = 0, memo_puts = 0, gcs = 0, gc_marked = 0;
     uint64_t jets = 0, skipped = 0; // jets taken, and list elements they skipped
+    uint64_t rules = 0, rule_misses = 0, rule_steps = 0; // rules taken, closure calls none matched, steps rules stood for
   };
   Stats stats_counters;
 
@@ -759,6 +763,131 @@ private:
   // so that each stays the index of its tree: interning is exact, so comparing
   // an index with them compares trees. 0, which no tree is, while jets are off.
   Tree _skip_line = 0, _newline = 0;
+
+  // Rule jets (TreeCalculus/Rules.lean): each rule is a pattern of a state
+  // `.reduce a b []` and the state it reaches, with variables. Patterns are
+  // hash-consed (_pats); one without variables is a LIT. A rule set's
+  // variables are its own and its patterns linear, so a pattern sits at one
+  // position of one set's applications (Pat::pos). _at[x] is the tree its
+  // owner pattern last matched at position x (0: it failed). Every write below
+  // x happens inside a match at x, so while x's owner is p and its tree t,
+  // each position below x holds what p's match of t put there, and matching p
+  // against t again stops at x: a closure's environment, the same tree from one
+  // iteration of a loop to the next, is matched once. Cleared by a collection,
+  // which may reuse an index.
+  struct Pat { uint8_t kind; uint32_t a, b, pos; }; // LIT tree, VAR n, STEM pat, FORK pat pat; pos: see _at
+  enum : uint8_t { P_LIT, P_VAR, P_STEM, P_FORK };
+  struct Src { uint8_t kind; uint32_t x; };     // a tree, what pattern x matched, or build slot x
+  enum : uint8_t { S_LIT, S_VAR, S_POS, S_SLOT };
+  struct Op { bool stem; Src u, v; };           // build slot: △u or △uv
+  struct RFrame { uint8_t tag; Src x, y; };     // APPLY_TO x | COMPUTE_AND_APPLY x y | CALL x
+  struct Rule { uint32_t la, lb, steps; bool reduce; std::vector<Op> ops; Src ra, rb; std::vector<RFrame> frames; };
+  struct At { Tree t; uint32_t owner; };
+  std::vector<Pat> _pats;
+  std::vector<At> _at;                  // per position: the tree its owner pattern last matched there
+  std::vector<Tree> _var, _slots;       // per position: what a variable there last matched; rhs nodes built
+  std::vector<Rule> _rules;
+  std::vector<std::vector<uint32_t>> _rule_sets; // a set's rules, the last one matched first
+  std::unordered_map<Tree, uint32_t> _rules_by_T, _rules_by_F; // a closure's body, a function
+  std::vector<uint8_t> _lit_filter = std::vector<uint8_t>(size_t(1) << 16);
+  std::vector<Tree> _rule_lits;
+  const Rule *_taken = nullptr;
+  std::vector<uint8_t> _rule_filter = std::vector<uint8_t>(size_t(1) << 16);
+  std::string _rules_text;
+public:
+#ifdef RULE_PROFILE
+  std::unordered_map<Tree, uint64_t> _prof, _prof_incl;
+  Tree _prof_T = 0;
+  uint64_t _prof_n = 0;
+  /** The closure body T of a closure △(△(△△T))y with y = △(△△)(△△E), or 0. */
+  Tree closure_body(Tree a) const {
+    if (a < 2) return 0;
+    const Node n = _arena[a];
+    if (!n.v || n.u < 2) return 0;
+    const Node u = _arena[n.u];
+    if (u.v || u.u < 2) return 0;
+    const Node u1 = _arena[u.u];
+    if (!u1.v || u1.u != 1) return 0;
+    const Node y = _arena[n.v];
+    if (!y.v || y.u < 2) return 0;
+    return u1.v;
+  }
+  void sample_stack() {
+    std::vector<Tree> seen;
+    bool first = true;
+    int depth = 0; // the innermost 256 calls: a loop's own body is near the top
+    for (const Frame *f = _top; f-- != _frames && depth < 256;) {
+      if (f->tag() != MEMOIZE) continue;
+      ++depth;
+      const Tree T = closure_body(key_a(f->key()));
+      if (!T) continue;
+      if (first) ++_prof[T], first = false;
+      static const bool incl = std::getenv("RULE_PROFILE_INCL");
+      if (!incl) return;
+      if (std::find(seen.begin(), seen.end(), T) == seen.end()) seen.push_back(T), ++_prof_incl[T];
+    }
+    if (first) ++_prof[0];
+  }
+  std::unordered_map<Tree, int> _miss_count;
+  FILE *_miss_file = nullptr;
+  void dump_tree(FILE *f, Tree root, std::unordered_map<Tree, bool> &done) {
+    std::vector<Tree> st{root};
+    while (!st.empty()) {
+      Tree x = st.back();
+      if (x == 1 || done.count(x)) { st.pop_back(); continue; }
+      Node n = _arena[x];
+      bool ready = (n.u == 1 || done.count(n.u)) && (!n.v || n.v == 1 || done.count(n.v));
+      if (!ready) { st.push_back(n.u); if (n.v) st.push_back(n.v); continue; }
+      st.pop_back(); done[x] = true;
+      std::fprintf(f, "n %u %u %u\n", x, n.u, n.v);
+    }
+  }
+  void dump_miss(Tree T, Tree a, Tree b) {
+    static const char *path = std::getenv("RULE_MISSES");
+    static const int per = std::getenv("RULE_MISSES_PER") ? std::atoi(std::getenv("RULE_MISSES_PER")) : 20;
+    if (!path) return;
+    if (!_miss_file) _miss_file = std::fopen(path, "w");
+    // RULE_MISSES_MB (default 2048): a run's envs are large, and each collection writes them again.
+    static const long cap = (std::getenv("RULE_MISSES_MB") ? std::atol(std::getenv("RULE_MISSES_MB")) : 2048) << 20;
+    if (std::ftell(_miss_file) > cap) return;
+    // The first `per`, then `per` more per doubling: a sample of the whole run, not of its start.
+    const uint64_t n = _miss_count[T]++;
+    if (n >= uint64_t(per) && n % (uint64_t(1) << (63 - __builtin_clzll(n / per)))) return;
+    // Each node is written once until a collection, which may reuse its index.
+    static std::unordered_map<Tree, bool> done;
+    static uint64_t gcs = ~uint64_t(0);
+    if (gcs != stats_counters.gcs) gcs = stats_counters.gcs, done.clear(), std::fprintf(_miss_file, "gc\n");
+    dump_tree(_miss_file, a, done); dump_tree(_miss_file, b, done);
+    std::fprintf(_miss_file, "sample %u %u %u\n", T, a, b);
+    std::fflush(_miss_file);
+  }
+  void dump_profile(const char *path) {
+    for (auto &kv : _miss_count) std::fprintf(stderr, "misses T=%u %d\n", kv.first, kv.second);
+    std::vector<std::pair<uint64_t, Tree>> v;
+    for (auto &kv : _prof) v.push_back({kv.second + _prof_incl[kv.first], kv.first});
+    for (auto &kv : _prof_incl) if (!_prof.count(kv.first)) v.push_back({kv.second, kv.first});
+    std::sort(v.rbegin(), v.rend());
+    FILE *f = std::fopen(path, "w");
+    std::unordered_map<Tree, bool> done;
+    for (size_t i = 0; i < v.size() && i < 200; ++i) {
+      // the tree as lines `id u v` (v = 0 for a stem), children first
+      std::vector<Tree> st{v[i].second};
+      while (!st.empty()) {
+        Tree x = st.back();
+        if (x == 1 || done.count(x)) { st.pop_back(); continue; }
+        Node n = _arena[x];
+        bool ready = (n.u == 1 || done.count(n.u)) && (!n.v || n.v == 1 || done.count(n.v));
+        if (!ready) { st.push_back(n.u); if (n.v) st.push_back(n.v); continue; }
+        st.pop_back(); done[x] = true;
+        std::fprintf(f, "n %u %u %u\n", x, n.u, n.v);
+      }
+      std::fprintf(f, "T %u %llu %llu\n", v[i].second, (unsigned long long)_prof[v[i].second], (unsigned long long)_prof_incl[v[i].second]);
+      std::fflush(f);
+    }
+    std::fclose(f);
+  }
+#endif
+private:
   bool _jets = JETS;
 
   static size_t round_up_pow2(size_t n) {
@@ -1427,7 +1556,180 @@ private:
     if constexpr (JETS) {
       _skip_line = _newline = 0;
       if (_jets) _skip_line = intern_dag(jets::skipLine), _newline = intern_dag(jets::newline);
+      intern_rules();
     }
+  }
+
+  uint32_t pat(uint8_t kind, uint32_t a, uint32_t b, std::unordered_map<uint64_t, uint32_t> &canon) {
+    if (kind == P_STEM && _pats[a].kind == P_LIT) return pat(P_LIT, stem(_pats[a].a), 0, canon);
+    if (kind == P_FORK && _pats[a].kind == P_LIT && _pats[b].kind == P_LIT) return pat(P_LIT, fork(_pats[a].a, _pats[b].a), 0, canon);
+    const uint64_t key = (uint64_t(kind) << 62) ^ (uint64_t(a) << 31) ^ b;
+    auto it = canon.find(key);
+    if (it != canon.end()) return it->second;
+    _pats.push_back({kind, a, b, ~0u});
+    if (kind == P_LIT) _rule_lits.push_back(a);
+    return canon[key] = uint32_t(_pats.size() - 1);
+  }
+
+  void pat_ids(uint32_t p, std::vector<uint32_t> &out) const {
+    out.push_back(p);
+    if (_pats[p].kind == P_STEM) pat_ids(_pats[p].a, out);
+    if (_pats[p].kind == P_FORK) pat_ids(_pats[p].a, out), pat_ids(_pats[p].b, out);
+  }
+
+  /** The rules file RUNNER_RULES names: a DAG of the trees the rules mention
+   * (3-word lines, as intern_dag reads them), then per rule `rule T steps`,
+   * `lhs r a b 0`, and `rhs r a b n frames…` or `rhs d r n frames…`, a
+   * pattern written prefix: S x, F x y, $n, or a tree's name. */
+  void intern_rules() {
+    _pats.clear(); _rules.clear(); _rule_sets.clear(); _rules_by_T.clear(); _rules_by_F.clear(); _rule_lits.clear();
+    std::fill(_rule_filter.begin(), _rule_filter.end(), 0);
+    std::fill(_lit_filter.begin(), _lit_filter.end(), 0);
+    if (!_jets) return;
+    if (_rules_text.empty()) {
+      const char *path = std::getenv("RUNNER_RULES");
+      if (!path || !*path) return;
+      std::ifstream in(path);
+      if (!in) throw std::runtime_error(std::string("cannot read RUNNER_RULES ") + path);
+      std::stringstream ss; ss << in.rdbuf(); _rules_text = ss.str();
+    }
+    std::unordered_map<std::string, Tree> env{{"\xe2\x96\xb3", leaf()}};
+    std::unordered_map<uint64_t, uint32_t> canon;
+    std::istringstream lines(_rules_text);
+    std::vector<std::string> w;
+    size_t at = 0;
+    uint32_t set = 0;
+    std::function<uint32_t()> sv = [&]() -> uint32_t {
+      const std::string &t = w.at(at++);
+      if (t == "S") { uint32_t u = sv(); return pat(P_STEM, u, 0, canon); }
+      if (t == "F") { uint32_t u = sv(); uint32_t v = sv(); return pat(P_FORK, u, v, canon); }
+      if (t[0] == '$') return pat(P_VAR, set << 20 | std::stoul(t.substr(1)), 0, canon);
+      return pat(P_LIT, env.at(t), 0, canon);
+    };
+    Rule rule{};
+    std::vector<uint32_t> lhs, set_root;
+    uint32_t npos = 0;
+    std::map<std::pair<uint32_t, int>, uint32_t> child_pos;
+    std::function<void(uint32_t, uint32_t)> place = [&](uint32_t p, uint32_t x) {
+      if (_pats[p].kind == P_LIT) return;
+      if (_pats[p].pos != ~0u && _pats[p].pos != x) throw std::runtime_error("rule pattern at two positions");
+      _pats[p].pos = x;
+      for (int i = 0; i < (_pats[p].kind == P_FORK ? 2 : _pats[p].kind == P_STEM ? 1 : 0); ++i) {
+        auto [it, fresh] = child_pos.emplace(std::make_pair(x, i), npos);
+        if (fresh) ++npos;
+        place(i ? _pats[p].b : _pats[p].a, it->second);
+      }
+    };
+    std::unordered_map<uint32_t, uint32_t> slot_of;
+    std::function<Src(uint32_t)> src = [&](uint32_t p) -> Src {
+      const Pat q = _pats[p];
+      if (q.kind == P_LIT) return {S_LIT, q.a};
+      if (std::find(lhs.begin(), lhs.end(), p) != lhs.end()) return {q.kind == P_VAR ? S_VAR : S_POS, q.pos};
+      if (q.kind == P_VAR) throw std::runtime_error("rule: a variable the lhs does not bind");
+      auto it = slot_of.find(p);
+      if (it != slot_of.end()) return {S_SLOT, it->second};
+      const Src u = src(q.a), v = q.kind == P_FORK ? src(q.b) : Src{S_LIT, 0};
+      rule.ops.push_back({q.kind == P_STEM, u, v});
+      return {S_SLOT, slot_of[p] = uint32_t(rule.ops.size() - 1)};
+    };
+    for (std::string line; std::getline(lines, line);) {
+      std::istringstream words(line);
+      w.clear();
+      for (std::string x; words >> x;) w.push_back(x);
+      if (w.empty()) continue;
+      at = 1;
+      if (w[0] == "target" || w[0] == "littarget") { // a closure body, a function, to sample (RULE_MISSES) before it has rules
+        const Tree T = env.at(w[1]);
+        const bool lit = w[0] == "littarget";
+        if ((lit ? _rules_by_F : _rules_by_T).emplace(T, uint32_t(_rule_sets.size())).second)
+          _rule_sets.emplace_back(), (lit ? _lit_filter : _rule_filter)[cold_index(T)] = 1, _rule_lits.push_back(T), set_root.push_back(npos), npos += 2;
+      } else if (w[0] == "rule" || w[0] == "litrule") {
+        const Tree T = env.at(w[1]);
+        const bool lit = w[0] == "litrule";
+        auto [it, fresh] = (lit ? _rules_by_F : _rules_by_T).emplace(T, uint32_t(_rule_sets.size()));
+        if (fresh) {
+          _rule_sets.emplace_back(), (lit ? _lit_filter : _rule_filter)[cold_index(T)] = 1, _rule_lits.push_back(T);
+          set_root.push_back(npos); npos += 2;
+        }
+        set = it->second;
+        rule = Rule{};
+        rule.steps = std::stoul(w[2]);
+      } else if (w[0] == "lhs") {
+        if (w[1] != "r") throw std::runtime_error("rule lhs must reduce");
+        at = 2; rule.la = sv(); rule.lb = sv();
+        if (w.at(at) != "0") throw std::runtime_error("rule lhs must have no frames");
+        lhs.clear(); pat_ids(rule.la, lhs); pat_ids(rule.lb, lhs);
+        place(rule.la, set_root[set] + 0); place(rule.lb, set_root[set] + 1);
+        std::vector<uint32_t> vars;
+        for (uint32_t p : lhs) if (_pats[p].kind == P_VAR) vars.push_back(p);
+        std::sort(vars.begin(), vars.end());
+        if (std::adjacent_find(vars.begin(), vars.end()) != vars.end()) throw std::runtime_error("rule lhs not linear");
+      } else if (w[0] == "rhs") {
+        at = 2;
+        rule.reduce = w[1] == "r";
+        slot_of.clear();
+        const uint32_t ra = sv(), rb = rule.reduce ? sv() : 0;
+        rule.ra = src(ra);
+        if (rule.reduce) rule.rb = src(rb);
+        const size_t n = std::stoul(w.at(at++));
+        for (size_t i = 0; i < n; ++i) {
+          const std::string &f = w.at(at++);
+          if (f == "ap") rule.frames.push_back({APPLY_TO, src(sv()), {S_LIT, 0}});
+          else if (f == "ca") { const Src x = src(sv()); rule.frames.push_back({COMPUTE_AND_APPLY, x, src(sv())}); }
+          else if (f == "call") rule.frames.push_back({CALL, src(sv()), {S_LIT, 0}});
+          else throw std::runtime_error("bad frame " + f);
+        }
+        if (_slots.size() < rule.ops.size()) _slots.resize(rule.ops.size());
+        _rule_sets[set].push_back(uint32_t(_rules.size()));
+        _rules.push_back(std::move(rule));
+      } else if (w.size() == 3) {
+        const Tree u = _arena[env.at(w[1])].u, x = env.at(w[2]);
+        env[w[0]] = u ? fork(u, x) : stem(x);
+      }
+    }
+    _at.assign(npos, At{0, ~0u});
+    _var.assign(npos, 0);
+  }
+
+  bool pmatch(uint32_t p, Tree t) {
+    const Pat &q = _pats[p];
+    if (q.kind == P_LIT) return t == q.a;
+    if (q.kind == P_VAR) { _var[q.pos] = t; return true; }
+    At &at = _at[q.pos];
+    if (at.owner == p && at.t == t) return true;
+    const Node n = _arena[t];
+    const bool ok = t != 1 && (q.kind == P_STEM ? !n.v && pmatch(q.a, n.u) : n.v && pmatch(q.a, n.u) && pmatch(q.b, n.v));
+    at = {ok ? t : 0, p};
+    return ok;
+  }
+
+  Tree src_val(Src s) const { return s.kind == S_LIT ? s.x : s.kind == S_VAR ? _var[s.x] : s.kind == S_POS ? _at[s.x].t : _slots[s.x]; }
+
+  /** The rule for T matching apply(a, b), if any, its rhs built into _slots. */
+  const Rule *find_rule(Tree T, Tree a, Tree b) {
+    auto it = _rules_by_T.find(T);
+    if (it == _rules_by_T.end()) return nullptr;
+    return find_rule_in(it->second, a, b);
+  }
+  const Rule *find_lit_rule(Tree a, Tree b) {
+    auto it = _rules_by_F.find(a);
+    if (it == _rules_by_F.end()) return nullptr;
+    return find_rule_in(it->second, a, b);
+  }
+  const Rule *find_rule_in(uint32_t set, Tree a, Tree b) {
+    std::vector<uint32_t> &rules = _rule_sets[set];
+    for (size_t r = 0; r < rules.size(); ++r) {
+      const Rule &rule = _rules[rules[r]];
+      if (!pmatch(rule.la, a) || !pmatch(rule.lb, b)) continue;
+      // The rule that matched last is tried first: a loop takes one rule many times in a row.
+      if (r) std::swap(rules[r], rules[0]);
+      for (size_t i = 0; i < rule.ops.size(); ++i) {
+        const Op &op = rule.ops[i];
+        _slots[i] = op.stem ? stem(src_val(op.u)) : fork(src_val(op.u), src_val(op.v));
+      }
+      return &rule;
+    }
+    return nullptr;
   }
 
   /**
@@ -1779,7 +2081,11 @@ public:
       mark(f->arg1());
       mark(f->arg2());
     }
-    if constexpr (JETS) mark(_skip_line), mark(_newline);
+    if constexpr (JETS) {
+      mark(_skip_line), mark(_newline);
+      for (Tree t : _rule_lits) mark(t);
+      std::fill(_at.begin(), _at.end(), At{0, ~0u});
+    }
     // Between mark and sweep is the one moment liveness is written down, which
     // is what lets the memo be filtered rather than dropped: nothing moves, so
     // an entry whose operands and result all survived still says exactly what
@@ -1972,6 +2278,23 @@ public:
     reduce: // ---- evaluate apply(a, b) ----
       {
         steps += STEP;
+#ifdef RULE_PROFILE
+        if (++_prof_n % 1009 == 0) {
+          _top = top;
+          // RULE_PROFILE_START=n: skip the first n samples, a run's setup.
+          static const uint64_t start = std::getenv("RULE_PROFILE_START") ? std::strtoull(std::getenv("RULE_PROFILE_START"), nullptr, 10) : 0;
+          if (_prof_n / 1009 >= start) sample_stack();
+          // RULE_PROFILE_STOP=n: a profile of the first n samples, then exit, for a generator
+          // that wants the hot loops of a run too long to finish.
+          static const uint64_t stop = std::getenv("RULE_PROFILE_STOP") ? std::strtoull(std::getenv("RULE_PROFILE_STOP"), nullptr, 10) : 0;
+          if (stop && _prof_n / 1009 >= stop) {
+            if (const char *pp = std::getenv("RULE_PROFILE")) dump_profile(pp);
+            if (_miss_file) std::fflush(_miss_file);
+            std::fprintf(stderr, "stop: steps %llu rules %llu ruled %llu misses %llu\n", (unsigned long long)(steps / STEP), (unsigned long long)stats_counters.rules, (unsigned long long)stats_counters.rule_steps, (unsigned long long)stats_counters.rule_misses);
+            std::_Exit(0);
+          }
+        }
+#endif
         if (EAGER_UNLIKELY(_due)) {
           _top = top;
           stats_counters.steps = steps / STEP;
@@ -2009,6 +2332,19 @@ public:
           // peek.hpp's S K peek drops it, and with it a reduction that might
           // not terminate, which a runner must not paper over.
           const uint64_t xn = node_word(arena, left(un));
+#ifdef RULE_PROFILE
+          if (right(xn) && left(xn) == 1) _prof_T = right(xn);
+#endif
+          if (JETS && EAGER_UNLIKELY((right(xn) && left(xn) == 1 && _rule_filter[cold_index(right(xn))]) || _lit_filter[cold_index(Tree(a))])) {
+            const Rule *rule = right(xn) && left(xn) == 1 && _rule_filter[cold_index(right(xn))] ? find_rule(right(xn), Tree(a), Tree(b)) : nullptr;
+            if (!rule && _lit_filter[cold_index(Tree(a))]) rule = find_lit_rule(Tree(a), Tree(b));
+            if (rule) { _taken = rule; goto take_rule; }
+            ++stats_counters.rule_misses;
+#ifdef RULE_PROFILE
+            if (right(xn) && left(xn) == 1 && _rules_by_T.count(right(xn))) dump_miss(right(xn), Tree(a), Tree(b));
+            else if (_rules_by_F.count(Tree(a))) dump_miss(Tree(a), Tree(a), Tree(b));
+#endif
+          }
           if (EAGER_LIKELY(right(xn) && left(xn) == 1)) { // u' = △△x₂: apply(x₂, apply(y, b))
             // top[-1] is at least the DONE frame; an APPLY_TO frame's second word is 0.
             if (right(xn) == 1) {                                                //   x₂ = △:   △(y b)
@@ -2038,12 +2374,24 @@ public:
         const uint64_t bn = node_word(arena, b);
         if (!right(bn)) {                                //   b = △d: apply(x, d)
           if (const Tree hit = recall(Tree(a), Tree(b), top, limit, uint32_t(steps))) { result = hit; goto dispatch; }
+          if (JETS && EAGER_UNLIKELY(_lit_filter[cold_index(Tree(a))])) {
+            if ((_taken = find_lit_rule(Tree(a), Tree(b)))) goto take_rule;
+#ifdef RULE_PROFILE
+            if (_rules_by_F.count(Tree(a))) dump_miss(Tree(a), Tree(a), Tree(b));
+#endif
+          }
           a = right(un);
           b = left(bn);
           goto reduce;
         }
         {                                                //   b = △de: apply(apply(y, d), e)
           if (const Tree hit = recall(Tree(a), Tree(b), top, limit, uint32_t(steps))) { result = hit; goto dispatch; }
+          if (JETS && EAGER_UNLIKELY(_lit_filter[cold_index(Tree(a))])) {
+            if ((_taken = find_lit_rule(Tree(a), Tree(b)))) goto take_rule;
+#ifdef RULE_PROFILE
+            if (_rules_by_F.count(Tree(a))) dump_miss(Tree(a), Tree(a), Tree(b));
+#endif
+          }
           // After the memo, so that the jet never makes slower what it answers.
           if (JETS && EAGER_UNLIKELY(a == _skip_line)) {
             Tree xs = Tree(b);
@@ -2057,6 +2405,22 @@ public:
           b = left(bn);
           goto reduce;
         }
+      }
+
+    take_rule: // ---- a rule jet matched: go on from its rhs ----
+      if constexpr (JETS) {
+        const Rule *rule = _taken;
+          ++stats_counters.rules;
+          steps += uint64_t(rule->steps - 1) * STEP;
+          stats_counters.rule_steps += rule->steps - 1;
+          const Tree ra = src_val(rule->ra), rb = rule->reduce ? src_val(rule->rb) : 0;
+          for (size_t i = rule->frames.size(); i-- > 0;) {
+            const RFrame &f = rule->frames[i];
+            push(top, limit, Frame(FrameTag(f.tag), src_val(f.x), f.tag == COMPUTE_AND_APPLY ? src_val(f.y) : 0));
+          }
+          if (rule->reduce) { a = ra; b = rb; goto reduce; }
+          result = ra;
+          goto dispatch;
       }
 
     dispatch: // ---- feed the result to the pending continuation ----

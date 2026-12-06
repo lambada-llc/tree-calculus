@@ -606,7 +606,7 @@ static int run_server() {
       const auto& now = g_e.stats_counters;
       std::fprintf(stderr,
           "runner-stats: %8.1fms steps=%llu hits=%llu puts=%llu gcs=%llu marked=%llu "
-          "jets=%llu skipped=%llu arena=%zu | %s\n",
+          "jets=%llu skipped=%llu rules=%llu misses=%llu ruled=%llu arena=%zu | %s\n",
           ms,
           (unsigned long long)(now.steps - before.steps),
           (unsigned long long)(now.memo_hits - before.memo_hits),
@@ -615,6 +615,9 @@ static int run_server() {
           (unsigned long long)(now.gc_marked - before.gc_marked),
           (unsigned long long)(now.jets - before.jets),
           (unsigned long long)(now.skipped - before.skipped),
+          (unsigned long long)(now.rules - before.rules),
+          (unsigned long long)(now.rule_misses - before.rule_misses),
+          (unsigned long long)(now.rule_steps - before.rule_steps),
           g_e.allocated(), what.c_str());
 #else
       std::fprintf(stderr, "runner-stats: %8.1fms arena=%zu | %s\n",
@@ -629,7 +632,12 @@ static int run_server() {
     line.clear();
     int c;
     while ((c = std::fgetc(stdin)) != EOF && c != '\n') line.push_back((char)c);
-    if (line.empty() && c == EOF) return 0;
+    if (line.empty() && c == EOF) {
+#ifdef RULE_PROFILE
+      if (const char *pp = std::getenv("RULE_PROFILE")) g_e.dump_profile(pp);
+#endif
+      return 0;
+    }
 
     // Tokenize: first word = verb, remainder = args.
     size_t sp = line.find(' ');
