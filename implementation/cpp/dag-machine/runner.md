@@ -196,6 +196,24 @@ goes before optimizing anything.
 `0` makes the eager runner reduce what its jets would answer, as it
 would without them, step for step.
 
+#### `RUNNER_SPECIALIZE` *(default: off; eager only)*
+
+`1` makes the eager runner run a function it has applied 1000 times from
+a template: its rules unfolded once on a variable argument, the steps
+that only the function decides taken at build time rather than on every
+application (see "specialization" in `eager-fastest.hpp`). `hot,budget,leaves`
+sets how often a function is applied before it gets one (1000), how many
+rules a template unfolds before it leaves the rest to a call (2000), and
+how many shapes of the argument it tells apart (256).
+
+The answers are the rules' — `test-specialize.cpp` checks that down to
+limits of 1 — but the `steps=` that `RUNNER_STATS` reports no longer count
+every rule: the ones a template took when it was built are not counted
+again. It pays where a reduction applies the same functions millions of
+times to new arguments: a tree-calculus context-mixing decoder ran 4.4-6.2x
+faster. Forest's build, whose reductions are short, takes the same time
+either way.
+
 #### `RUNNER_HUGEPAGES` *(default: off; eager only)*
 
 Any non-`0` value backs the arena, the hash-consing table and the memo
