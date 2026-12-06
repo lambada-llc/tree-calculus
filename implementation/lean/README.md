@@ -27,6 +27,7 @@ order can produce a different value either).
 | [`TreeCalculus/Runtime.lean`](TreeCalculus/Runtime.lean) | `RStep J`: `step` with a memo (any policy) and jets `J`; `runtime_sound` |
 | [`TreeCalculus/Symbolic.lean`](TreeCalculus/Symbolic.lean) | `sstep`: `step` on values with variables; `sstep_next` |
 | [`TreeCalculus/Check.lean`](TreeCalculus/Check.lean) | `checkRun`, `checkDropThrough`: kernel-decided, sound for every argument; `DropJet.reaches` |
+| [`TreeCalculus/Rules.lean`](TreeCalculus/Rules.lean) | `Rule`: a state with variables and the one `srun` reaches from it; `Rule.check` reruns it, `RuleJet.reaches` makes checked rules jets of `runtime_sound` |
 
 `Eval.sn` is proven without any axioms (`#print axioms Eval.sn` reports none —
 not even `propext` or choice). So are `run_iff_apply` and `runtime_sound`; the
@@ -74,6 +75,7 @@ theorem runtime_sound (hj : ∀ s t, J s t → Reaches s t) (hm : m.Sound)
     (h : Star (RStep J) ⟨.reduce a b [], [], m⟩ ⟨.dispatch r [], [], m'⟩) :
     Apply a.toTerm b.toTerm r.toTerm ∧ m'.Sound
 theorem DropJet.reaches (h : checkDropThrough F ks n = true) : DropJet F ks s t → Reaches s t
+theorem RuleJet.reaches (h : rules.all Rule.check = true) : RuleJet rules s t → Reaches s t
 ```
 
 With `Eval.sn_steps_value`, `a ⬝ b` is strongly normalizing and reduces to `r`

@@ -196,6 +196,35 @@ goes before optimizing anything.
 `0` makes the eager runner reduce what its jets would answer, as it
 would without them, step for step.
 
+#### `RUNNER_RULES` *(default: none; eager only)*
+
+A file of rule jets for one program, proven by `Rule.check` in
+[`TreeCalculus/Rules.lean`](../../lean/TreeCalculus/Rules.lean): each rule
+is a state `reduce a b` with variables and the state it reaches in a
+number of steps. Where the eager runner would apply a closure
+`△(△(△△T))y` whose body `T` has rules, or a function a `litrule` names,
+it tries them after the memo, and on a match goes straight to the rule's
+right-hand side under the same binding. A rule that matches nothing costs
+a lookup; one that is wrong cannot be written, because the file's own
+Lean check fails. `RUNNER_JETS=0` turns these off too.
+
+The file is a DAG of the trees the rules mention (3-word lines, as a
+`.dag` builds values), then per rule `rule T steps` (or `litrule F
+steps`), `lhs r a b 0`, and `rhs r a b n frames…` or `rhs d r n
+frames…`, a frame `ap x`, `ca f x` or `call f`, a pattern written prefix:
+`S x`, `F x y`, `$n` or a tree's name. A rule's variables must occur once
+on its left.
+
+Rules are written by a generator from samples of the program's own run.
+A runner built with `-DRULE_PROFILE` provides them: `RULE_PROFILE=file`
+writes the closure bodies the run spends its time in (every 1009th step,
+the innermost closure on the stack; with `RULE_PROFILE_INCL=1` every one
+within 256 calls of the top), `RULE_PROFILE_START=n` and
+`RULE_PROFILE_STOP=n` bound the samples taken, and `RULE_MISSES=file`
+writes calls of a rules file's targets that no rule matched (`target T`,
+`littarget F` lines; the first `RULE_MISSES_PER`, default 20, of each, then
+as many again per doubling, up to `RULE_MISSES_MB`, default 2048).
+
 #### `RUNNER_HUGEPAGES` *(default: off; eager only)*
 
 Any non-`0` value backs the arena, the hash-consing table and the memo

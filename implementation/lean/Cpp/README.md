@@ -27,6 +27,10 @@ so `DropJet.reaches skipLine_check` makes `DropJet skipLine [newline]` a `J` of 
 - A jet fires on exactly the tree `Jets/Trees.lean` defines — `intern_dag` reads
   [`jets.hpp`](../../cpp/jets.hpp)'s copy of `trees/*.dag` as `dag2lean.mjs` does, and `test.sh`
   checks both are what `trees/embed.mjs` writes — and takes only `DropJet` transitions.
+- A rule of `RUNNER_RULES` (`intern_rules`) fires on exactly the instances of its `lhs` that
+  `pmatch` accepts, binding each variable to what it matched, and goes on from its `rhs` built
+  under that binding, over the frames underneath: a `RuleJet` transition. The file's rules are
+  the ones its program's own Lean file checks with `Rule.check`.
 - Lean's kernel.
 
 ## Regenerating the trees
