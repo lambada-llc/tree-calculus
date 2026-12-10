@@ -1768,6 +1768,10 @@ public:
     sweep_into(capacity_for(_live - (_run_end - _run)));
   }
 
+  /** Whether f is the MEMOIZE frame of a step reached as the tail of the
+   * step whose MEMOIZE frame is under it (see the MEMOIZE pop). */
+  bool tail_step(const Frame *f) const { return f != _frames && f->tag() == MEMOIZE && f[-1].tag() == MEMOIZE; }
+
   /** The first half of a collection: mark what the roots and the frames
    * reach, filter the memo by it and trim the run to it. Between it and
    * sweep_into() is where collect_at() decides the budget, which the table the
@@ -1776,10 +1780,22 @@ public:
     _live = 0;
     for (Tree root : _roots) mark(root);
     for (const Frame *f = _frames; f != _top; ++f) { // a reduction in progress is live
+      if (tail_step(f)) continue;
       mark(f->arg1());
       mark(f->arg2());
     }
     if constexpr (JETS) mark(_skip_line), mark(_newline);
+    // A tail step's (a, b) is not a root: the step it became computes its
+    // answer, so nothing needs the pair unless something else still holds it.
+    // Rooting it kept every state a tail loop passed through alive until the
+    // loop ended: a loop of 3 million iterations peaked at 637 MB instead of
+    // 272 MB, and a decoder running for hours spent 40% of its time marking
+    // those states. A tail step whose pair did not survive keeps its frame but
+    // records nothing (key 0 is an empty slot). Not pushing those frames at
+    // all frees as much, but loses every tail step's memo entry, which cost a
+    // library build's expect tests 3% more steps.
+    for (Frame *f = _frames; f != _top; ++f)
+      if (tail_step(f) && !(marked(key_a(f->key())) && marked(key_b(f->key())))) f->lo = 0;
     // Between mark and sweep is the one moment liveness is written down, which
     // is what lets the memo be filtered rather than dropped: nothing moves, so
     // an entry whose operands and result all survived still says exactly what
