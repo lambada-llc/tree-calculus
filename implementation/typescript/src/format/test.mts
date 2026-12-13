@@ -75,6 +75,10 @@ function test_dagz() {
   const app = (l: number, r: number) => (nodes.push([l, r]), nodes.length - 1);
   const list = (xs: number[]) => xs.reduceRight((rest, x) => app(app(0, x), rest), 0);
   const root = list(rows.map(row => list(row.map(b => b ? 1 : 0))));
-  check({ nodes, root }, m.of_list(rows.map(row => m.of_list(row.map(b => m.of_bool(b === 1))))), 'rows');
+  const rowsTree = m.of_list(rows.map(row => m.of_list(row.map(b => m.of_bool(b === 1)))));
+  check({ nodes, root }, rowsTree, 'rows');
+  // Files written by version 1 of the format still decode: the bytes it wrote for the same DAGs.
+  assert_equal_tree(identity, dagz.of(e, Uint8Array.from([0xf1, 0x1a, 0x80])), 'identity, version 1');
+  assert_equal_tree(rowsTree, dagz.of(e, Uint8Array.from([0xf2, 0xcb, 0x32, 0x80, 0xa1, 0xfe])), 'rows, version 1');
 }
 
