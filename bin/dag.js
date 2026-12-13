@@ -369,15 +369,13 @@ var SQUASH_TABLE = [
   65535
 ];
 var LOGIT = 3071;
-function squash(d) {
-  if (d >= 3072)
-    return 65535;
-  if (d <= -3072)
-    return 1;
+var SQUASH = new Int32Array(2 * LOGIT + 1);
+for (let d = -LOGIT; d <= LOGIT; d++) {
   const i = d + 3072 >> 7, w = d + 3072 & 127;
   const v = SQUASH_TABLE[i] * (128 - w) + SQUASH_TABLE[i + 1] * w + 64 >> 7;
-  return v < 1 ? 1 : v > 65535 ? 65535 : v;
+  SQUASH[d + LOGIT] = v < 1 ? 1 : v > 65535 ? 65535 : v;
 }
+var squash = (d) => d > LOGIT ? 65535 : d < -LOGIT ? 1 : SQUASH[d + LOGIT];
 var STRETCH = new Int16Array(65536);
 {
   let pi = 0;
@@ -419,11 +417,7 @@ var APM_RATE = 4;
 var APM_WEIGHT = 1;
 var Model = class {
   constructor() {
-    this.check = new Uint8Array(1 << TABLE_BITS);
-    this.fast = new Int16Array(1 << TABLE_BITS);
-    this.fastN = new Uint8Array(1 << TABLE_BITS);
-    this.slow = new Uint16Array(1 << TABLE_BITS);
-    this.slowN = new Uint8Array(1 << TABLE_BITS);
+    this.table = new Int32Array(2 << TABLE_BITS);
     this.w1 = new Int32Array(SETS * INPUTS);
     this.w1Set = new Uint8Array(SETS);
     this.w2 = new Int32Array(SETS * INPUTS);
@@ -433,6 +427,8 @@ var Model = class {
     this.history = new Int32Array(8);
     this.count = 0;
     this.ctx = new Uint32Array(CONTEXTS);
+    this.slots = new Int32Array(CONTEXTS);
+    this.x = new Int32Array(INPUTS);
   }
   record(o) {
     this.history[this.count++ & 7] = o;
@@ -453,21 +449,20 @@ var Model = class {
   decide(code, tag, k, v, bit) {
     const ti = tag < 2 ? tag : 2 + Math.min(k, 29);
     const tc = tag < 2 ? tag + 1 : mix(mix(3, k), v);
-    const slots = [], x = [];
+    const t = this.table, slots = this.slots, x = this.x;
     for (let i = 0; i < CONTEXTS; i++) {
-      const h = fin(mix(mix(this.ctx[i], tc), i)), ix = h & (1 << TABLE_BITS) - 1, ck = h >>> 24;
-      if (this.check[ix] !== ck) {
-        this.check[ix] = ck;
-        this.fast[ix] = 0;
-        this.fastN[ix] = 0;
-        this.slow[ix] = 32768;
-        this.slowN[ix] = 0;
+      const h = fin(mix(mix(this.ctx[i], tc), i)), ix = (h & (1 << TABLE_BITS) - 1) << 1, ck = h >>> 24;
+      let a2 = t[ix];
+      if ((a2 & 255) !== ck) {
+        a2 = t[ix] = ck;
+        t[ix + 1] = 32768;
       }
-      slots.push(ix);
-      x.push(this.fast[ix], this.slowN[ix] ? STRETCH[this.slow[ix]] * SLOW_SCALE >> 8 : 0);
+      slots[i] = ix;
+      x[2 * i] = t[ix + 1] >> 16;
+      x[2 * i + 1] = a2 >> 10 ? STRETCH[t[ix + 1] & 65535] * SLOW_SCALE >> 8 : 0;
     }
-    x.push(256);
-    const d1 = this.mix(this.w1, this.w1Set, ti, x), d2 = this.mix(this.w2, this.w2Set, ti, x);
+    x[INPUTS - 1] = 256;
+    const d1 = this.mix(this.w1, this.w1Set, ti), d2 = this.mix(this.w2, this.w2Set, ti);
     const dm = d1 + d2 >> 1, pm = squash(dm);
     const a = ti * 25;
     if (!this.apmSet[ti]) {
@@ -480,22 +475,22 @@ var Model = class {
     let p = pm * (4 - APM_WEIGHT) + pa * APM_WEIGHT >> 2;
     p = p < 1 ? 1 : p > 65535 ? 65535 : p;
     const r = code(bit, p);
-    this.learn(this.w1, ti, x, (r << 16) - squash(d1), SLOW_RATE);
-    this.learn(this.w2, ti, x, (r << 16) - squash(d2), 65536);
+    this.learn(this.w1, ti, (r << 16) - squash(d1), SLOW_RATE);
+    this.learn(this.w2, ti, (r << 16) - squash(d2), 65536);
     this.apm[ai] += ((r << 16) - this.apm[ai]) * (256 - wf) >> 8 + APM_RATE;
     this.apm[ai + 1] += ((r << 16) - this.apm[ai + 1]) * wf >> 8 + APM_RATE;
-    for (const ix of slots) {
-      this.fast[ix] += (r ? FAST : -FAST) - this.fast[ix] >> this.fastN[ix];
-      if (this.fastN[ix] < 2)
-        this.fastN[ix]++;
-      this.slow[ix] += Math.floor(((r << 16) - this.slow[ix]) * RATE[this.slowN[ix]] / 65536);
-      if (this.slowN[ix] < SLOW_LIMIT)
-        this.slowN[ix]++;
+    for (let i = 0; i < CONTEXTS; i++) {
+      const ix = slots[i], a2 = t[ix], fastN = a2 >> 8 & 3, slowN = a2 >> 10;
+      let fast = t[ix + 1] >> 16, slow = t[ix + 1] & 65535;
+      fast += (r ? FAST : -FAST) - fast >> fastN;
+      slow += Math.floor(((r << 16) - slow) * RATE[slowN] / 65536);
+      t[ix] = a2 & 255 | (fastN < 2 ? fastN + 1 : 2) << 8 | (slowN < SLOW_LIMIT ? slowN + 1 : slowN) << 10;
+      t[ix + 1] = fast << 16 | slow;
     }
     return r;
   }
-  mix(w, initialized, set, x) {
-    const o = set * INPUTS;
+  mix(w, initialized, set) {
+    const o = set * INPUTS, x = this.x;
     if (!initialized[set]) {
       initialized[set] = 1;
       for (let i = 0; i < INPUTS; i++)
@@ -506,10 +501,13 @@ var Model = class {
       dot += w[o + i] * x[i];
     return clamp(Math.floor(dot / 65536));
   }
-  learn(w, set, x, err, rate) {
-    const o = set * INPUTS, round = 2 ** (LEARN - 1), scale = 2 ** LEARN;
+  // The rates are powers of two, so err × rate / 65536 is exact and so is its
+  // product with an input, which stays within 32 bits: truncating that product
+  // and rounding off LEARN bits can be done in integers.
+  learn(w, set, err, rate) {
+    const o = set * INPUTS, x = this.x, e = err * rate / 65536;
     for (let i = 0; i < INPUTS; i++)
-      w[o + i] += Math.floor((Math.trunc(x[i] * err * rate / 65536) + round) / scale);
+      w[o + i] += (x[i] * e | 0) + (1 << LEARN - 1) >> LEARN;
   }
 };
 var Decoder = class {
