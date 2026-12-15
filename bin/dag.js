@@ -401,11 +401,8 @@ var fin = (h) => {
 var LEAF = 1;
 var NEW = 2;
 var REF = 3;
-var SETS = 32;
-var CONTEXTS = 6;
-var INPUTS = 2 * CONTEXTS + 1;
-var TABLE_BITS = 24;
-var RATE = Array.from({ length: 256 }, (_, n) => Math.floor(131072 / (2 * n + 3)));
+var KINDS = 32;
+var RATE = Int32Array.from({ length: 256 }, (_, n) => Math.floor(131072 / (2 * n + 3)));
 var FAST = 256;
 var WEIGHT = 16384;
 var SLOW_WEIGHT = 16384;
@@ -415,43 +412,194 @@ var SLOW_RATE = 8192;
 var LEARN = 12;
 var APM_RATE = 4;
 var APM_WEIGHT = 1;
+var RECENT = 64;
+var RECENT_HALVE = 400;
+var LISTED = 8;
+var ESCAPE = 0.6;
+var TARGET_SCALE = 128;
+var TARGET_WEIGHT = 18481;
+var TABLE_BITS = 20;
+var CONTEXTS = 8;
+var INPUTS = 2 * CONTEXTS + 2 + 1;
+var Targets = class {
+  constructor() {
+    this.recent = new Int32Array(RECENT);
+    this.recents = 0;
+    this.hits = new Float64Array(RECENT + 1);
+    this.lists = /* @__PURE__ */ new Map();
+    this.list = null;
+    this.key = 0;
+    this.target = [new Int32Array(RECENT), new Int32Array(LISTED)];
+    this.weight = [new Float64Array(RECENT), new Float64Array(LISTED)];
+    this.count = new Int32Array(2);
+    this.escape = new Float64Array(2);
+    this.n = 0;
+    this.hits[0] = 0.5;
+    this.hits[RECENT] = 1;
+  }
+  enter(s) {
+    this.key = s.side ? mix(22, s.sibling) : mix(mix(23, s.parent), s.spine);
+  }
+  /** A reference begins, to one of n positions. */
+  start(n) {
+    this.n = n;
+    for (let r = 0; r < this.recents; r++) {
+      this.target[0][r] = this.recent[r];
+      this.weight[0][r] = this.hits[r];
+    }
+    this.count[0] = this.recents;
+    this.escape[0] = this.hits[RECENT];
+    const L = this.list = this.lists.get(this.key) || null, m2 = L ? L.n : 0;
+    for (let r = 0; r < m2; r++) {
+      this.target[1][r] = L.target[r];
+      this.weight[1][r] = L.weight[r];
+    }
+    this.count[1] = m2;
+    this.escape[1] = ESCAPE * (m2 + 1);
+  }
+  /** Each guess as a stretched probability that bit k of the position is 1, given its higher bits v. */
+  inputs(x, at, k, v) {
+    const n = this.n, lo = v << k + 1, mid = lo + (1 << k), hi = mid + (1 << k);
+    const s0 = (mid < n ? mid : n) - lo, s1 = hi <= n ? 1 << k : n > mid ? n - mid : 0;
+    for (let q = 0; q < 2; q++) {
+      const t = this.target[q], w = this.weight[q], e = this.escape[q] / n;
+      let m0 = 0, m1 = 0;
+      for (let r = 0, c = this.count[q]; r < c; r++) {
+        if (t[r] >> k & 1)
+          m1 += w[r];
+        else
+          m0 += w[r];
+      }
+      m0 += e * s0;
+      m1 += e * s1;
+      let p = Math.floor(65536 * (m1 + 1e-9) / (m0 + m1 + 2e-9));
+      p = p < 1 ? 1 : p > 65535 ? 65535 : p;
+      x[at + q] = STRETCH[p] * TARGET_SCALE >> 8;
+    }
+  }
+  /** Bit k of the position turned out to be r. */
+  decided(k, r) {
+    for (let q = 0; q < 2; q++) {
+      const t = this.target[q], w = this.weight[q];
+      let o = 0;
+      for (let i = 0, c = this.count[q]; i < c; i++)
+        if ((t[i] >> k & 1) === r) {
+          t[o] = t[i];
+          w[o] = w[i];
+          o++;
+        }
+      this.count[q] = o;
+    }
+  }
+  /** The reference pointed to position v. */
+  end(v) {
+    const M = this.recent, H = this.hits;
+    let r = 0;
+    while (r < this.recents && M[r] !== v)
+      r++;
+    H[r < this.recents ? r : RECENT] += 1;
+    let total = 0;
+    for (let i2 = 0; i2 <= RECENT; i2++)
+      total += H[i2];
+    if (total > RECENT_HALVE)
+      for (let i2 = 0; i2 <= RECENT; i2++)
+        H[i2] *= 0.5;
+    if (r === this.recents) {
+      if (this.recents < RECENT)
+        this.recents++;
+      r = this.recents - 1;
+    }
+    for (let i2 = r; i2 > 0; i2--)
+      M[i2] = M[i2 - 1];
+    M[0] = v;
+    let L = this.list;
+    if (!L)
+      this.lists.set(this.key, L = { n: 0, target: new Int32Array(LISTED), weight: new Float64Array(LISTED) });
+    let i = 0;
+    while (i < L.n && L.target[i] !== v)
+      i++;
+    if (i < L.n)
+      L.weight[i] += 1;
+    else if (L.n < LISTED) {
+      L.target[L.n] = v;
+      L.weight[L.n] = 1;
+      L.n++;
+    } else {
+      let m2 = 0;
+      for (let j = 1; j < LISTED; j++)
+        if (L.weight[j] < L.weight[m2])
+          m2 = j;
+      L.target[m2] = v;
+      L.weight[m2] = 1;
+    }
+  }
+};
 var Model = class {
   constructor() {
     this.table = new Int32Array(2 << TABLE_BITS);
-    this.w1 = new Int32Array(SETS * INPUTS);
-    this.w1Set = new Uint8Array(SETS);
-    this.w2 = new Int32Array(SETS * INPUTS);
-    this.w2Set = new Uint8Array(SETS);
-    this.apm = new Uint16Array(SETS * 25);
-    this.apmSet = new Uint8Array(SETS);
-    this.history = new Int32Array(8);
+    this.w = new Int32Array(KINDS * 17 * INPUTS);
+    this.wSet = new Uint8Array(KINDS * 17);
+    this.set = new Int32Array(2);
+    this.d = new Int32Array(2);
+    this.apm = new Uint16Array(KINDS * 25);
+    this.apmSet = new Uint8Array(KINDS);
+    this.history = new Int32Array(16);
     this.count = 0;
     this.ctx = new Uint32Array(CONTEXTS);
     this.slots = new Int32Array(CONTEXTS);
     this.x = new Int32Array(INPUTS);
+    this.targets = new Targets();
+    this.base = new Uint32Array(CONTEXTS);
+    this.group = new Uint32Array(CONTEXTS);
+    this.top = -1;
+    this.pv = -1;
   }
   record(o) {
-    this.history[this.count++ & 7] = o;
+    this.history[this.count++ & 15] = o;
   }
   enter(s) {
+    const H = this.history, n = this.count;
     let hh = 0;
     for (let i = 0; i < 8; i++)
-      hh = mix(hh, this.history[this.count - 1 - i & 7] + 1);
+      hh = mix(hh, H[n - 1 - i & 15] + 1);
+    let hl = hh;
+    for (let i = 8; i < 16; i++)
+      hl = mix(hl, H[n - 1 - i & 15] + 1);
     const c = this.ctx;
-    c[0] = mix(1, s.side);
-    c[1] = mix(mix(mix(2, s.side), s.spine), s.h0);
-    c[2] = mix(mix(3, s.path), s.plen);
-    c[3] = mix(4, hh);
-    c[4] = mix(mix(5, s.side), s.spine);
-    c[5] = mix(mix(mix(mix(6, s.side), s.spine), s.h0), s.h1);
+    c[0] = mix(mix(mix(2, s.side), s.spine), s.h0);
+    c[1] = mix(mix(3, s.path), s.plen);
+    c[2] = mix(4, hh);
+    c[3] = mix(mix(5, s.side), s.spine);
+    c[4] = mix(mix(mix(mix(6, s.side), s.spine), s.h0), s.h1);
+    c[5] = mix(mix(mix(mix(mix(8, s.side), s.spine), s.h0), s.h1), s.h2);
+    c[6] = mix(mix(10, hl), s.side);
+    c[7] = mix(mix(mix(14, s.sides), s.side), s.spine > 3 ? 3 : s.spine);
+    for (let j = 0; j < CONTEXTS; j++)
+      this.base[j] = fin(mix(c[j], j));
+    this.top = -1;
+    this.pv = -1;
+    this.targets.enter(s);
   }
   /** Codes one decision: tag 0 asks "△?", 1 "written earlier?", 2 bit k of a position whose higher bits are v. */
   decide(code, tag, k, v, bit) {
     const ti = tag < 2 ? tag : 2 + Math.min(k, 29);
-    const tc = tag < 2 ? tag + 1 : mix(mix(3, k), v);
-    const t = this.table, slots = this.slots, x = this.x;
-    for (let i = 0; i < CONTEXTS; i++) {
-      const h = fin(mix(mix(this.ctx[i], tc), i)), ix = (h & (1 << TABLE_BITS) - 1) << 1, ck = h >>> 24;
+    const t = this.table, slots = this.slots, x = this.x, C = CONTEXTS;
+    const positional = tag === 2;
+    let slot = tag, align = ~1;
+    if (positional) {
+      const top = k | 3, j = top - k, pv = v >> j;
+      slot = (1 << j) + (v & (1 << j) - 1);
+      align = ~15;
+      if (top !== this.top || pv !== this.pv) {
+        this.top = top;
+        this.pv = pv;
+        for (let i = 0; i < C; i++)
+          this.group[i] = fin(mix(mix(this.base[i], top + 1e3), pv));
+      }
+    }
+    for (let i = 0; i < C; i++) {
+      const h = positional ? this.group[i] : this.base[i];
+      const ix = (h & (1 << TABLE_BITS) - 1 & align | slot) << 1, ck = (h >>> 24 ^ slot * 37) & 255;
       let a2 = t[ix];
       if ((a2 & 255) !== ck) {
         a2 = t[ix] = ck;
@@ -461,9 +609,28 @@ var Model = class {
       x[2 * i] = t[ix + 1] >> 16;
       x[2 * i + 1] = a2 >> 10 ? STRETCH[t[ix + 1] & 65535] * SLOW_SCALE >> 8 : 0;
     }
+    if (positional)
+      this.targets.inputs(x, 2 * C, k, v);
+    else
+      x[2 * C] = x[2 * C + 1] = 0;
     x[INPUTS - 1] = 256;
-    const d1 = this.mix(this.w1, this.w1Set, ti), d2 = this.mix(this.w2, this.w2Set, ti);
-    const dm = d1 + d2 >> 1, pm = squash(dm);
+    const H = this.history, n = this.count;
+    const set = this.set, d = this.d, w = this.w, N = INPUTS, C2 = 2 * C;
+    set[0] = ti;
+    set[1] = KINDS + ti * 16 + (H[n - 1 & 15] & 3) * 4 + (H[n - 2 & 15] & 3);
+    for (let m2 = 0; m2 < 2; m2++) {
+      const o = set[m2] * N;
+      if (!this.wSet[set[m2]]) {
+        this.wSet[set[m2]] = 1;
+        for (let i = 0; i < N; i++)
+          w[o + i] = i === N - 1 ? 0 : i >= C2 ? TARGET_WEIGHT : i & 1 ? SLOW_WEIGHT : WEIGHT;
+      }
+      let dot = 0;
+      for (let i = 0; i < N; i++)
+        dot += w[o + i] * x[i];
+      d[m2] = clamp(Math.floor(dot / 65536));
+    }
+    const dm = d[0] + d[1] >> 1, pm = squash(dm);
     const a = ti * 25;
     if (!this.apmSet[ti]) {
       this.apmSet[ti] = 1;
@@ -475,11 +642,16 @@ var Model = class {
     let p = pm * (4 - APM_WEIGHT) + pa * APM_WEIGHT >> 2;
     p = p < 1 ? 1 : p > 65535 ? 65535 : p;
     const r = code(bit, p);
-    this.learn(this.w1, ti, (r << 16) - squash(d1), SLOW_RATE);
-    this.learn(this.w2, ti, (r << 16) - squash(d2), 65536);
+    if (positional)
+      this.targets.decided(k, r);
+    for (let m2 = 0; m2 < 2; m2++) {
+      const o = set[m2] * N, e = ((r << 16) - squash(d[m2])) * (m2 ? 65536 : SLOW_RATE) / 65536;
+      for (let i = 0; i < N; i++)
+        w[o + i] += (x[i] * e | 0) + (1 << LEARN - 1) >> LEARN;
+    }
     this.apm[ai] += ((r << 16) - this.apm[ai]) * (256 - wf) >> 8 + APM_RATE;
     this.apm[ai + 1] += ((r << 16) - this.apm[ai + 1]) * wf >> 8 + APM_RATE;
-    for (let i = 0; i < CONTEXTS; i++) {
+    for (let i = 0; i < C; i++) {
       const ix = slots[i], a2 = t[ix], fastN = a2 >> 8 & 3, slowN = a2 >> 10;
       let fast = t[ix + 1] >> 16, slow = t[ix + 1] & 65535;
       fast += (r ? FAST : -FAST) - fast >> fastN;
@@ -488,26 +660,6 @@ var Model = class {
       t[ix + 1] = fast << 16 | slow;
     }
     return r;
-  }
-  mix(w, initialized, set) {
-    const o = set * INPUTS, x = this.x;
-    if (!initialized[set]) {
-      initialized[set] = 1;
-      for (let i = 0; i < INPUTS; i++)
-        w[o + i] = i === INPUTS - 1 ? 0 : i & 1 ? SLOW_WEIGHT : WEIGHT;
-    }
-    let dot = 0;
-    for (let i = 0; i < INPUTS; i++)
-      dot += w[o + i] * x[i];
-    return clamp(Math.floor(dot / 65536));
-  }
-  // The rates are powers of two, so err × rate / 65536 is exact and so is its
-  // product with an input, which stays within 32 bits: truncating that product
-  // and rounding off LEARN bits can be done in integers.
-  learn(w, set, err, rate) {
-    const o = set * INPUTS, x = this.x, e = err * rate / 65536;
-    for (let i = 0; i < INPUTS; i++)
-      w[o + i] += (x[i] * e | 0) + (1 << LEARN - 1) >> LEARN;
   }
 };
 var Decoder = class {
@@ -539,9 +691,9 @@ var Decoder = class {
   }
 };
 function walk(code, known) {
-  const model = new Model();
   if (code(0, 1))
     raise("dagz: written by a later version of the format");
+  const model = new Model();
   const nodes = [[0, 0]];
   const token = [0], args = [0];
   const written = /* @__PURE__ */ new Map();
@@ -558,12 +710,14 @@ function walk(code, known) {
     if (model.decide(code, 1, 0, 0, x !== null && written.has(x) ? 1 : 0)) {
       const i = x === null ? 0 : written.get(x) - 1;
       const width = n > 1 ? (n - 1).toString(2).length : 1;
+      model.targets.start(n);
       let v = 0;
       for (let k = width - 1; k >= 0; k--)
-        v = v * 2 + model.decide(code, 2, k, v, i >> k & 1);
+        v = v * 2 + (v * 2 + 1 << k >= n ? 0 : model.decide(code, 2, k, v, i >> k & 1));
       if (v >= n)
         raise("dagz: reference to a node not yet written");
       model.record(REF);
+      model.targets.end(v);
       token[v + 1] = v + 1;
       args[v + 1] = 0;
       result = v + 1;
@@ -572,15 +726,35 @@ function walk(code, known) {
     model.record(NEW);
     stack.push({ x, s, left: -1 });
     const l = x === null ? null : known.nodes[x][0];
-    start(l, { ...s, side: 0, spine: s.side === 0 ? s.spine + 1 : 1, path: s.path << 1 & 15, plen: Math.min(s.plen + 1, 4) });
+    start(l, {
+      ...s,
+      side: 0,
+      spine: s.side === 0 ? s.spine + 1 : 1,
+      path: s.path << 1 & 15,
+      plen: Math.min(s.plen + 1, 4),
+      sides: s.sides << 1 >>> 0,
+      sibling: 0,
+      parent: mix(mix(s.side, s.spine), s.h0)
+    });
   };
-  start(known && known.root, { side: 1, spine: 0, path: 0, plen: 0, h0: 0, h1: 0 });
+  start(known && known.root, { side: 1, spine: 0, path: 0, plen: 0, sides: 0, h0: 0, h1: 0, h2: 0, sibling: 0, parent: 0 });
   while (stack.length) {
     const f = stack[stack.length - 1];
     if (f.left < 0) {
       f.left = result;
       const li = result, s = f.s;
-      const r = { side: 1, spine: 0, path: (s.path << 1 | 1) & 15, plen: Math.min(s.plen + 1, 4), h0: mix(token[li], args[li]), h1: s.h0 };
+      const r = {
+        side: 1,
+        spine: 0,
+        path: (s.path << 1 | 1) & 15,
+        plen: Math.min(s.plen + 1, 4),
+        sides: (s.sides << 1 | 1) >>> 0,
+        h0: mix(token[li], args[li]),
+        h1: s.h0,
+        h2: s.h1,
+        sibling: li,
+        parent: mix(mix(s.side, s.spine), s.h0)
+      };
       const rx = f.x === null ? null : known.nodes[f.x][1];
       start(rx, r);
     } else {
