@@ -12,10 +12,10 @@
 // it is, the head and argument count of the applications it is an argument of,
 // the last few sides and choices; and guesses at which node a reference points
 // to, from recent references and from those that followed the same sibling.
-// The mix is weighted by what the last two children were. None of them knows about lists or any other data encoding: data is cheap when the
-// tree that produces it is small. Everything but those guesses is integer
-// arithmetic, and they use doubles only in ways IEEE 754 rounds the same
-// everywhere, so encoder and decoder agree bit for bit on any platform.
+// The mix is weighted by what the last two children were. None of them knows
+// about lists or any other data encoding: data is cheap when the tree that
+// produces it is small. Everything is integer arithmetic, so encoder and
+// decoder agree bit for bit on any platform.
 
 import { Evaluator, raise } from "../common.mjs";
 
@@ -75,7 +75,7 @@ const APM_WEIGHT = 1;        // ... and counts APM_WEIGHT/4
 const RECENT = 64;           // distinct targets remembered by recency
 const RECENT_HALVE = 400;    // their counts halve once they sum past this
 const LISTED = 8;            // targets remembered per sibling, the least used replaced
-const ESCAPE = 0.6;          // a sibling's list puts ESCAPE × (targets listed + 1) on "none of these"
+const ESCAPE = 3;            // a sibling's list puts ESCAPE/5 × (targets listed + 1) on "none of these"
 const TARGET_SCALE = 128;    // a guess's stretch enters the mixer × TARGET_SCALE/256 ...
 const TARGET_WEIGHT = 18481; // ... at this initial weight
 
@@ -96,23 +96,24 @@ type Slot = { side: number, spine: number, path: number, plen: number, sides: nu
 // recency rank, and up to LISTED targets of references at the same key (left
 // sibling, or parent and depth for a left child), weighted by use. As
 // position bits are decided, a guess keeps only the candidates that agree.
-// Their weights are doubles, but only ever added, halved, multiplied and
-// divided, which IEEE 754 rounds the same everywhere.
-type List = { n: number, target: Int32Array, weight: Float64Array };
+// Weights are integers: a rank's in units of 1/HIT, a listed target's in
+// units of 1/5 (so that the escape is whole).
+const HIT = 1024;
+type List = { n: number, target: Int32Array, weight: Int32Array };
 class Targets {
   private recent = new Int32Array(RECENT);
   private recents = 0;
-  private hits = new Float64Array(RECENT + 1);  // by rank; [RECENT]: misses
+  private hits = new Int32Array(RECENT + 1);  // by rank; [RECENT]: misses
   private lists = new Map<number, List>();
   private list: List | null = null;
   private key = 0;
   // The candidates still in play, per guess.
   private target = [new Int32Array(RECENT), new Int32Array(LISTED)];
-  private weight = [new Float64Array(RECENT), new Float64Array(LISTED)];
+  private weight = [new Int32Array(RECENT), new Int32Array(LISTED)];
   private count = new Int32Array(2);
-  private escape = new Float64Array(2);
+  private escape = new Int32Array(2);
   private n = 0;
-  constructor() { this.hits[0] = 0.5; this.hits[RECENT] = 1; }
+  constructor() { this.hits[0] = HIT / 2; this.hits[RECENT] = HIT; }
 
   enter(s: Slot): void {
     this.key = s.side ? mix(22, s.sibling) : mix(mix(23, s.parent), s.spine);
@@ -130,12 +131,17 @@ class Targets {
   inputs(x: Int32Array, at: number, k: number, v: number): void {
     const n = this.n, lo = v << (k + 1), mid = lo + (1 << k), hi = mid + (1 << k);
     const s0 = (mid < n ? mid : n) - lo, s1 = hi <= n ? 1 << k : n > mid ? n - mid : 0;
+    // The escape is spread over n positions, so both sides are counted n
+    // times over. Below 2^25 nodes they stay below 2^53, exact in a
+    // JavaScript number, and they are halved until their sum is below 2^32,
+    // so 65536 × m1 is exact too and so is the quotient's floor.
     for (let q = 0; q < 2; q++) {
-      const t = this.target[q], w = this.weight[q], e = this.escape[q] / n;
-      let m0 = 0, m1 = 0;
-      for (let r = 0, c = this.count[q]; r < c; r++) { if ((t[r] >> k) & 1) m1 += w[r]; else m0 += w[r]; }
-      m0 += e * s0; m1 += e * s1;
-      let p = Math.floor(65536 * (m1 + 1e-9) / (m0 + m1 + 2e-9));
+      const t = this.target[q], w = this.weight[q], e = this.escape[q];
+      let w0 = 0, w1 = 0;
+      for (let r = 0, c = this.count[q]; r < c; r++) { if ((t[r] >> k) & 1) w1 += w[r]; else w0 += w[r]; }
+      let m0 = w0 * n + e * s0, m1 = w1 * n + e * s1;
+      while (m0 + m1 >= 4294967296) { m0 = Math.floor(m0 / 2); m1 = Math.floor(m1 / 2); }
+      let p = Math.floor(65536 * m1 / (m0 + m1));
       p = p < 1 ? 1 : p > 65535 ? 65535 : p;
       x[at + q] = (STRETCH[p] * TARGET_SCALE) >> 8;
     }
@@ -154,23 +160,23 @@ class Targets {
     const M = this.recent, H = this.hits;
     let r = 0;
     while (r < this.recents && M[r] !== v) r++;
-    H[r < this.recents ? r : RECENT] += 1;
+    H[r < this.recents ? r : RECENT] += HIT;
     let total = 0;
     for (let i = 0; i <= RECENT; i++) total += H[i];
-    if (total > RECENT_HALVE) for (let i = 0; i <= RECENT; i++) H[i] *= 0.5;
+    if (total > RECENT_HALVE * HIT) for (let i = 0; i <= RECENT; i++) H[i] >>= 1;
     if (r === this.recents) { if (this.recents < RECENT) this.recents++; r = this.recents - 1; }
     for (let i = r; i > 0; i--) M[i] = M[i - 1];
     M[0] = v;
     let L = this.list;
-    if (!L) this.lists.set(this.key, L = { n: 0, target: new Int32Array(LISTED), weight: new Float64Array(LISTED) });
+    if (!L) this.lists.set(this.key, L = { n: 0, target: new Int32Array(LISTED), weight: new Int32Array(LISTED) });
     let i = 0;
     while (i < L.n && L.target[i] !== v) i++;
-    if (i < L.n) L.weight[i] += 1;
-    else if (L.n < LISTED) { L.target[L.n] = v; L.weight[L.n] = 1; L.n++; }
+    if (i < L.n) L.weight[i] += 5;
+    else if (L.n < LISTED) { L.target[L.n] = v; L.weight[L.n] = 5; L.n++; }
     else {
       let m = 0;
       for (let j = 1; j < LISTED; j++) if (L.weight[j] < L.weight[m]) m = j;
-      L.target[m] = v; L.weight[m] = 1;
+      L.target[m] = v; L.weight[m] = 5;
     }
   }
 }

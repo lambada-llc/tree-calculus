@@ -415,27 +415,28 @@ var APM_WEIGHT = 1;
 var RECENT = 64;
 var RECENT_HALVE = 400;
 var LISTED = 8;
-var ESCAPE = 0.6;
+var ESCAPE = 3;
 var TARGET_SCALE = 128;
 var TARGET_WEIGHT = 18481;
 var TABLE_BITS = 20;
 var CONTEXTS = 8;
 var INPUTS = 2 * CONTEXTS + 2 + 1;
+var HIT = 1024;
 var Targets = class {
   constructor() {
     this.recent = new Int32Array(RECENT);
     this.recents = 0;
-    this.hits = new Float64Array(RECENT + 1);
+    this.hits = new Int32Array(RECENT + 1);
     this.lists = /* @__PURE__ */ new Map();
     this.list = null;
     this.key = 0;
     this.target = [new Int32Array(RECENT), new Int32Array(LISTED)];
-    this.weight = [new Float64Array(RECENT), new Float64Array(LISTED)];
+    this.weight = [new Int32Array(RECENT), new Int32Array(LISTED)];
     this.count = new Int32Array(2);
-    this.escape = new Float64Array(2);
+    this.escape = new Int32Array(2);
     this.n = 0;
-    this.hits[0] = 0.5;
-    this.hits[RECENT] = 1;
+    this.hits[0] = HIT / 2;
+    this.hits[RECENT] = HIT;
   }
   enter(s) {
     this.key = s.side ? mix(22, s.sibling) : mix(mix(23, s.parent), s.spine);
@@ -462,17 +463,20 @@ var Targets = class {
     const n = this.n, lo = v << k + 1, mid = lo + (1 << k), hi = mid + (1 << k);
     const s0 = (mid < n ? mid : n) - lo, s1 = hi <= n ? 1 << k : n > mid ? n - mid : 0;
     for (let q = 0; q < 2; q++) {
-      const t = this.target[q], w = this.weight[q], e = this.escape[q] / n;
-      let m0 = 0, m1 = 0;
+      const t = this.target[q], w = this.weight[q], e = this.escape[q];
+      let w0 = 0, w1 = 0;
       for (let r = 0, c = this.count[q]; r < c; r++) {
         if (t[r] >> k & 1)
-          m1 += w[r];
+          w1 += w[r];
         else
-          m0 += w[r];
+          w0 += w[r];
       }
-      m0 += e * s0;
-      m1 += e * s1;
-      let p = Math.floor(65536 * (m1 + 1e-9) / (m0 + m1 + 2e-9));
+      let m0 = w0 * n + e * s0, m1 = w1 * n + e * s1;
+      while (m0 + m1 >= 4294967296) {
+        m0 = Math.floor(m0 / 2);
+        m1 = Math.floor(m1 / 2);
+      }
+      let p = Math.floor(65536 * m1 / (m0 + m1));
       p = p < 1 ? 1 : p > 65535 ? 65535 : p;
       x[at + q] = STRETCH[p] * TARGET_SCALE >> 8;
     }
@@ -497,13 +501,13 @@ var Targets = class {
     let r = 0;
     while (r < this.recents && M[r] !== v)
       r++;
-    H[r < this.recents ? r : RECENT] += 1;
+    H[r < this.recents ? r : RECENT] += HIT;
     let total = 0;
     for (let i2 = 0; i2 <= RECENT; i2++)
       total += H[i2];
-    if (total > RECENT_HALVE)
+    if (total > RECENT_HALVE * HIT)
       for (let i2 = 0; i2 <= RECENT; i2++)
-        H[i2] *= 0.5;
+        H[i2] >>= 1;
     if (r === this.recents) {
       if (this.recents < RECENT)
         this.recents++;
@@ -514,15 +518,15 @@ var Targets = class {
     M[0] = v;
     let L = this.list;
     if (!L)
-      this.lists.set(this.key, L = { n: 0, target: new Int32Array(LISTED), weight: new Float64Array(LISTED) });
+      this.lists.set(this.key, L = { n: 0, target: new Int32Array(LISTED), weight: new Int32Array(LISTED) });
     let i = 0;
     while (i < L.n && L.target[i] !== v)
       i++;
     if (i < L.n)
-      L.weight[i] += 1;
+      L.weight[i] += 5;
     else if (L.n < LISTED) {
       L.target[L.n] = v;
-      L.weight[L.n] = 1;
+      L.weight[L.n] = 5;
       L.n++;
     } else {
       let m2 = 0;
@@ -530,7 +534,7 @@ var Targets = class {
         if (L.weight[j] < L.weight[m2])
           m2 = j;
       L.target[m2] = v;
-      L.weight[m2] = 1;
+      L.weight[m2] = 5;
     }
   }
 };
