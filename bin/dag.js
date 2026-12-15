@@ -418,8 +418,9 @@ var LISTED = 8;
 var ESCAPE = 0.6;
 var TARGET_SCALE = 128;
 var TARGET_WEIGHT = 18481;
-var V1 = { contexts: [0, 1, 2, 3, 4, 5], tableBits: 24, byLastKinds: false, skip: false, targets: false, buckets: false };
-var V2 = { contexts: [1, 2, 3, 4, 5, 6, 7, 8], tableBits: 20, byLastKinds: true, skip: true, targets: true, buckets: true };
+var TABLE_BITS = 20;
+var CONTEXTS = 8;
+var INPUTS = 2 * CONTEXTS + 2 + 1;
 var Targets = class {
   constructor() {
     this.recent = new Int32Array(RECENT);
@@ -534,29 +535,24 @@ var Targets = class {
   }
 };
 var Model = class {
-  constructor(version) {
-    this.version = version;
+  constructor() {
+    this.table = new Int32Array(2 << TABLE_BITS);
+    this.w = new Int32Array(KINDS * 17 * INPUTS);
+    this.wSet = new Uint8Array(KINDS * 17);
     this.set = new Int32Array(2);
     this.d = new Int32Array(2);
     this.apm = new Uint16Array(KINDS * 25);
     this.apmSet = new Uint8Array(KINDS);
     this.history = new Int32Array(16);
     this.count = 0;
+    this.ctx = new Uint32Array(CONTEXTS);
+    this.slots = new Int32Array(CONTEXTS);
+    this.x = new Int32Array(INPUTS);
+    this.targets = new Targets();
+    this.base = new Uint32Array(CONTEXTS);
+    this.group = new Uint32Array(CONTEXTS);
     this.top = -1;
     this.pv = -1;
-    this.table = new Int32Array(2 << version.tableBits);
-    this.mask = (1 << version.tableBits) - 1;
-    this.contexts = version.contexts.length;
-    this.inputs = 2 * this.contexts + (version.targets ? 2 : 0) + 1;
-    const sets = KINDS * (version.byLastKinds ? 16 : 1);
-    this.w = new Int32Array((KINDS + sets) * this.inputs);
-    this.wSet = new Uint8Array(KINDS + sets);
-    this.ctx = new Uint32Array(this.contexts);
-    this.slots = new Int32Array(this.contexts);
-    this.x = new Int32Array(this.inputs);
-    this.targets = version.targets ? new Targets() : null;
-    this.base = new Uint32Array(this.contexts);
-    this.group = new Uint32Array(this.contexts);
   }
   record(o) {
     this.history[this.count++ & 15] = o;
@@ -566,57 +562,31 @@ var Model = class {
     let hh = 0;
     for (let i = 0; i < 8; i++)
       hh = mix(hh, H[n - 1 - i & 15] + 1);
-    const c = this.ctx, v = this.version.contexts;
-    for (let j = 0; j < this.contexts; j++) {
-      switch (v[j]) {
-        case 0:
-          c[j] = mix(1, s.side);
-          break;
-        case 1:
-          c[j] = mix(mix(mix(2, s.side), s.spine), s.h0);
-          break;
-        case 2:
-          c[j] = mix(mix(3, s.path), s.plen);
-          break;
-        case 3:
-          c[j] = mix(4, hh);
-          break;
-        case 4:
-          c[j] = mix(mix(5, s.side), s.spine);
-          break;
-        case 5:
-          c[j] = mix(mix(mix(mix(6, s.side), s.spine), s.h0), s.h1);
-          break;
-        case 6:
-          c[j] = mix(mix(mix(mix(mix(8, s.side), s.spine), s.h0), s.h1), s.h2);
-          break;
-        case 7: {
-          let h = hh;
-          for (let i = 8; i < 16; i++)
-            h = mix(h, H[n - 1 - i & 15] + 1);
-          c[j] = mix(mix(10, h), s.side);
-          break;
-        }
-        case 8:
-          c[j] = mix(mix(mix(14, s.sides), s.side), s.spine > 3 ? 3 : s.spine);
-          break;
-      }
-    }
-    if (this.version.buckets) {
-      for (let j = 0; j < this.contexts; j++)
-        this.base[j] = fin(mix(c[j], j));
-      this.top = -1;
-      this.pv = -1;
-    }
-    this.targets?.enter(s);
+    let hl = hh;
+    for (let i = 8; i < 16; i++)
+      hl = mix(hl, H[n - 1 - i & 15] + 1);
+    const c = this.ctx;
+    c[0] = mix(mix(mix(2, s.side), s.spine), s.h0);
+    c[1] = mix(mix(3, s.path), s.plen);
+    c[2] = mix(4, hh);
+    c[3] = mix(mix(5, s.side), s.spine);
+    c[4] = mix(mix(mix(mix(6, s.side), s.spine), s.h0), s.h1);
+    c[5] = mix(mix(mix(mix(mix(8, s.side), s.spine), s.h0), s.h1), s.h2);
+    c[6] = mix(mix(10, hl), s.side);
+    c[7] = mix(mix(mix(14, s.sides), s.side), s.spine > 3 ? 3 : s.spine);
+    for (let j = 0; j < CONTEXTS; j++)
+      this.base[j] = fin(mix(c[j], j));
+    this.top = -1;
+    this.pv = -1;
+    this.targets.enter(s);
   }
   /** Codes one decision: tag 0 asks "△?", 1 "written earlier?", 2 bit k of a position whose higher bits are v. */
   decide(code, tag, k, v, bit) {
     const ti = tag < 2 ? tag : 2 + Math.min(k, 29);
-    const t = this.table, slots = this.slots, x = this.x, C = this.contexts;
-    const buckets = this.version.buckets, positional = tag === 2;
+    const t = this.table, slots = this.slots, x = this.x, C = CONTEXTS;
+    const positional = tag === 2;
     let slot = tag, align = ~1;
-    if (buckets && positional) {
+    if (positional) {
       const top = k | 3, j = top - k, pv = v >> j;
       slot = (1 << j) + (v & (1 << j) - 1);
       align = ~15;
@@ -627,18 +597,9 @@ var Model = class {
           this.group[i] = fin(mix(mix(this.base[i], top + 1e3), pv));
       }
     }
-    const tc = positional ? mix(mix(3, k), v) : tag + 1;
     for (let i = 0; i < C; i++) {
-      let ix, ck;
-      if (buckets) {
-        const h = positional ? this.group[i] : this.base[i];
-        ix = (h & this.mask & align | slot) << 1;
-        ck = (h >>> 24 ^ slot * 37) & 255;
-      } else {
-        const h = fin(mix(mix(this.ctx[i], tc), i));
-        ix = (h & this.mask) << 1;
-        ck = h >>> 24;
-      }
+      const h = positional ? this.group[i] : this.base[i];
+      const ix = (h & (1 << TABLE_BITS) - 1 & align | slot) << 1, ck = (h >>> 24 ^ slot * 37) & 255;
       let a2 = t[ix];
       if ((a2 & 255) !== ck) {
         a2 = t[ix] = ck;
@@ -648,17 +609,15 @@ var Model = class {
       x[2 * i] = t[ix + 1] >> 16;
       x[2 * i + 1] = a2 >> 10 ? STRETCH[t[ix + 1] & 65535] * SLOW_SCALE >> 8 : 0;
     }
-    if (this.targets) {
-      if (positional)
-        this.targets.inputs(x, 2 * C, k, v);
-      else
-        x[2 * C] = x[2 * C + 1] = 0;
-    }
-    x[this.inputs - 1] = 256;
+    if (positional)
+      this.targets.inputs(x, 2 * C, k, v);
+    else
+      x[2 * C] = x[2 * C + 1] = 0;
+    x[INPUTS - 1] = 256;
     const H = this.history, n = this.count;
-    const set = this.set, d = this.d, w = this.w, N = this.inputs, C2 = 2 * C;
+    const set = this.set, d = this.d, w = this.w, N = INPUTS, C2 = 2 * C;
     set[0] = ti;
-    set[1] = KINDS + (this.version.byLastKinds ? ti * 16 + (H[n - 1 & 15] & 3) * 4 + (H[n - 2 & 15] & 3) : ti);
+    set[1] = KINDS + ti * 16 + (H[n - 1 & 15] & 3) * 4 + (H[n - 2 & 15] & 3);
     for (let m2 = 0; m2 < 2; m2++) {
       const o = set[m2] * N;
       if (!this.wSet[set[m2]]) {
@@ -683,7 +642,7 @@ var Model = class {
     let p = pm * (4 - APM_WEIGHT) + pa * APM_WEIGHT >> 2;
     p = p < 1 ? 1 : p > 65535 ? 65535 : p;
     const r = code(bit, p);
-    if (this.targets && positional)
+    if (positional)
       this.targets.decided(k, r);
     for (let m2 = 0; m2 < 2; m2++) {
       const o = set[m2] * N, e = ((r << 16) - squash(d[m2])) * (m2 ? 65536 : SLOW_RATE) / 65536;
@@ -732,10 +691,9 @@ var Decoder = class {
   }
 };
 function walk(code, known) {
-  const version = code(known ? 1 : 0, 1) ? V2 : V1;
-  if (version === V2 && code(0, 1))
+  if (code(0, 1))
     raise("dagz: written by a later version of the format");
-  const model = new Model(version);
+  const model = new Model();
   const nodes = [[0, 0]];
   const token = [0], args = [0];
   const written = /* @__PURE__ */ new Map();
@@ -752,14 +710,14 @@ function walk(code, known) {
     if (model.decide(code, 1, 0, 0, x !== null && written.has(x) ? 1 : 0)) {
       const i = x === null ? 0 : written.get(x) - 1;
       const width = n > 1 ? (n - 1).toString(2).length : 1;
-      model.targets?.start(n);
+      model.targets.start(n);
       let v = 0;
       for (let k = width - 1; k >= 0; k--)
-        v = v * 2 + (version.skip && v * 2 + 1 << k >= n ? 0 : model.decide(code, 2, k, v, i >> k & 1));
+        v = v * 2 + (v * 2 + 1 << k >= n ? 0 : model.decide(code, 2, k, v, i >> k & 1));
       if (v >= n)
         raise("dagz: reference to a node not yet written");
       model.record(REF);
-      model.targets?.end(v);
+      model.targets.end(v);
       token[v + 1] = v + 1;
       args[v + 1] = 0;
       result = v + 1;

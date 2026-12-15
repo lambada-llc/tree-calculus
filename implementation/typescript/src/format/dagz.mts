@@ -10,10 +10,9 @@
 // under a prediction that mixes adaptive contexts, all of which read the walk:
 // the side of its parent a child is on, how far down a chain of left children
 // it is, the head and argument count of the applications it is an argument of,
-// the last few sides and choices. Version 2 adds guesses at which node a
-// reference points to, from recent references and from those that followed the
-// same sibling, and weights its mix by what the last two children were. None
-// of them knows about lists or any other data encoding: data is cheap when the
+// the last few sides and choices; and guesses at which node a reference points
+// to, from recent references and from those that followed the same sibling.
+// The mix is weighted by what the last two children were. None of them knows about lists or any other data encoding: data is cheap when the
 // tree that produces it is small. Everything but those guesses is integer
 // arithmetic, and they use doubles only in ways IEEE 754 rounds the same
 // everywhere, so encoder and decoder agree bit for bit on any platform.
@@ -72,7 +71,7 @@ const SLOW_RATE = 8192;      // the first mixer learns at SLOW_RATE/65536 of the
 const LEARN = 12;            // weights move by input × error × rate / 2^(16 + LEARN)
 const APM_RATE = 4;          // the final adjustment moves 1/2^APM_RATE of the way
 const APM_WEIGHT = 1;        // ... and counts APM_WEIGHT/4
-// Version 2's guesses at a reference's target (see Targets).
+// Guesses at a reference's target (see Targets).
 const RECENT = 64;           // distinct targets remembered by recency
 const RECENT_HALVE = 400;    // their counts halve once they sum past this
 const LISTED = 8;            // targets remembered per sibling, the least used replaced
@@ -80,18 +79,9 @@ const ESCAPE = 0.6;          // a sibling's list puts ESCAPE × (targets listed 
 const TARGET_SCALE = 128;    // a guess's stretch enters the mixer × TARGET_SCALE/256 ...
 const TARGET_WEIGHT = 18481; // ... at this initial weight
 
-// What the two versions of the model consist of; a file's first decision says
-// which one wrote it (see walk).
-type Version = {
-  contexts: number[],  // which contexts of Model.enter feed the mixers
-  tableBits: number,
-  byLastKinds: boolean, // the second mixer's weight set also depends on the last two children's kinds
-  skip: boolean,        // a position bit that only one value allows is not coded
-  targets: boolean,     // guesses at a reference's target feed the mixers
-  buckets: boolean,     // a context's decisions at one child share a few cache lines
-};
-const V1: Version = { contexts: [0, 1, 2, 3, 4, 5], tableBits: 24, byLastKinds: false, skip: false, targets: false, buckets: false };
-const V2: Version = { contexts: [1, 2, 3, 4, 5, 6, 7, 8], tableBits: 20, byLastKinds: true, skip: true, targets: true, buckets: true };
+const TABLE_BITS = 20;       // context states in the table: 2^TABLE_BITS
+const CONTEXTS = 8;          // see Model.enter
+const INPUTS = 2 * CONTEXTS + 2 + 1;  // a fast and a slow state per context, the two target guesses, a bias
 
 // A child as the contexts see it. path and sides hold the sides taken from
 // the root, the last 4 (plen of them valid) and the last 32; h0, h1 and h2 the
@@ -190,46 +180,29 @@ class Model {
   // adjacent int32s, so a lookup touches one cache line rather than one per
   // field: [2i] = check | fast count << 8 | slow count << 10, [2i + 1] =
   // fast << 16 | slow.
-  private table: Int32Array;
-  private mask: number;
-  private contexts: number;
-  private inputs: number;
+  private table = new Int32Array(2 << TABLE_BITS);
   // Two mixers' weight sets, the first's (one per decision kind) then the
-  // second's; a set is initialized when first used.
-  private w: Int32Array;
-  private wSet: Uint8Array;
+  // second's (per decision kind and the last two children's kinds); a set is
+  // initialized when first used.
+  private w = new Int32Array(KINDS * 17 * INPUTS);
+  private wSet = new Uint8Array(KINDS * 17);
   private set = new Int32Array(2);
   private d = new Int32Array(2);
   private apm = new Uint16Array(KINDS * 25);
   private apmSet = new Uint8Array(KINDS);
   private history = new Int32Array(16);
   private count = 0;
-  private ctx: Uint32Array;
-  private slots: Int32Array;
-  private x: Int32Array;
-  readonly targets: Targets | null;
+  private ctx = new Uint32Array(CONTEXTS);
+  private slots = new Int32Array(CONTEXTS);
+  private x = new Int32Array(INPUTS);
+  readonly targets = new Targets();
   // Buckets: per context, the hash of its value at this child, and of that
   // and the 4 position bits being decided (top, the highest of them, and pv,
   // the bits above them).
-  private base: Uint32Array;
-  private group: Uint32Array;
+  private base = new Uint32Array(CONTEXTS);
+  private group = new Uint32Array(CONTEXTS);
   private top = -1;
   private pv = -1;
-
-  constructor(readonly version: Version) {
-    this.table = new Int32Array(2 << version.tableBits);
-    this.mask = (1 << version.tableBits) - 1;
-    this.contexts = version.contexts.length;
-    this.inputs = 2 * this.contexts + (version.targets ? 2 : 0) + 1;
-    const sets = KINDS * (version.byLastKinds ? 16 : 1);
-    this.w = new Int32Array((KINDS + sets) * this.inputs); this.wSet = new Uint8Array(KINDS + sets);
-    this.ctx = new Uint32Array(this.contexts);
-    this.slots = new Int32Array(this.contexts);
-    this.x = new Int32Array(this.inputs);
-    this.targets = version.targets ? new Targets() : null;
-    this.base = new Uint32Array(this.contexts);
-    this.group = new Uint32Array(this.contexts);
-  }
 
   record(o: number): void {
     this.history[this.count++ & 15] = o;
@@ -239,34 +212,32 @@ class Model {
     const H = this.history, n = this.count;
     let hh = 0;
     for (let i = 0; i < 8; i++) hh = mix(hh, H[(n - 1 - i) & 15] + 1);
-    const c = this.ctx, v = this.version.contexts;
-    for (let j = 0; j < this.contexts; j++) {
-      switch (v[j]) {
-        case 0: c[j] = mix(1, s.side); break;
-        case 1: c[j] = mix(mix(mix(2, s.side), s.spine), s.h0); break;
-        case 2: c[j] = mix(mix(3, s.path), s.plen); break;
-        case 3: c[j] = mix(4, hh); break;
-        case 4: c[j] = mix(mix(5, s.side), s.spine); break;
-        case 5: c[j] = mix(mix(mix(mix(6, s.side), s.spine), s.h0), s.h1); break;
-        case 6: c[j] = mix(mix(mix(mix(mix(8, s.side), s.spine), s.h0), s.h1), s.h2); break;
-        case 7: { let h = hh; for (let i = 8; i < 16; i++) h = mix(h, H[(n - 1 - i) & 15] + 1); c[j] = mix(mix(10, h), s.side); break; }
-        case 8: c[j] = mix(mix(mix(14, s.sides), s.side), s.spine > 3 ? 3 : s.spine); break;
-      }
-    }
-    if (this.version.buckets) { for (let j = 0; j < this.contexts; j++) this.base[j] = fin(mix(c[j], j)); this.top = -1; this.pv = -1; }
-    this.targets?.enter(s);
+    let hl = hh;
+    for (let i = 8; i < 16; i++) hl = mix(hl, H[(n - 1 - i) & 15] + 1);
+    const c = this.ctx;
+    c[0] = mix(mix(mix(2, s.side), s.spine), s.h0);
+    c[1] = mix(mix(3, s.path), s.plen);
+    c[2] = mix(4, hh);
+    c[3] = mix(mix(5, s.side), s.spine);
+    c[4] = mix(mix(mix(mix(6, s.side), s.spine), s.h0), s.h1);
+    c[5] = mix(mix(mix(mix(mix(8, s.side), s.spine), s.h0), s.h1), s.h2);
+    c[6] = mix(mix(10, hl), s.side);
+    c[7] = mix(mix(mix(14, s.sides), s.side), s.spine > 3 ? 3 : s.spine);
+    for (let j = 0; j < CONTEXTS; j++) this.base[j] = fin(mix(c[j], j));
+    this.top = -1; this.pv = -1;
+    this.targets.enter(s);
   }
 
   /** Codes one decision: tag 0 asks "△?", 1 "written earlier?", 2 bit k of a position whose higher bits are v. */
   decide(code: (bit: number, p: number) => number, tag: number, k: number, v: number, bit: number): number {
     const ti = tag < 2 ? tag : 2 + Math.min(k, 29);
-    const t = this.table, slots = this.slots, x = this.x, C = this.contexts;
-    // Bucketed, a context's "△?" and "written earlier?" share an aligned pair
+    const t = this.table, slots = this.slots, x = this.x, C = CONTEXTS;
+    // A context's "△?" and "written earlier?" share an aligned pair
     // of slots, and each 4 position bits from the top share an aligned 16, in
     // which the bits below the highest one pick the slot.
-    const buckets = this.version.buckets, positional = tag === 2;
+    const positional = tag === 2;
     let slot = tag, align = ~1;
-    if (buckets && positional) {
+    if (positional) {
       const top = k | 3, j = top - k, pv = v >> j;
       slot = (1 << j) + (v & ((1 << j) - 1)); align = ~15;
       if (top !== this.top || pv !== this.pv) {
@@ -274,30 +245,21 @@ class Model {
         for (let i = 0; i < C; i++) this.group[i] = fin(mix(mix(this.base[i], top + 1000), pv));
       }
     }
-    const tc = positional ? mix(mix(3, k), v) : tag + 1;
     for (let i = 0; i < C; i++) {
-      let ix: number, ck: number;
-      if (buckets) {
-        const h = positional ? this.group[i] : this.base[i];
-        ix = ((h & this.mask & align) | slot) << 1; ck = ((h >>> 24) ^ (slot * 37)) & 255;
-      } else {
-        const h = fin(mix(mix(this.ctx[i], tc), i));
-        ix = (h & this.mask) << 1; ck = h >>> 24;
-      }
+      const h = positional ? this.group[i] : this.base[i];
+      const ix = ((h & ((1 << TABLE_BITS) - 1) & align) | slot) << 1, ck = ((h >>> 24) ^ (slot * 37)) & 255;
       let a = t[ix];
       if ((a & 255) !== ck) { a = t[ix] = ck; t[ix + 1] = 32768; }
       slots[i] = ix;
       x[2 * i] = t[ix + 1] >> 16;
       x[2 * i + 1] = a >> 10 ? (STRETCH[t[ix + 1] & 65535] * SLOW_SCALE) >> 8 : 0;
     }
-    if (this.targets) {
-      if (positional) this.targets.inputs(x, 2 * C, k, v); else x[2 * C] = x[2 * C + 1] = 0;
-    }
-    x[this.inputs - 1] = 256;
+    if (positional) this.targets.inputs(x, 2 * C, k, v); else x[2 * C] = x[2 * C + 1] = 0;
+    x[INPUTS - 1] = 256;
     const H = this.history, n = this.count;
-    const set = this.set, d = this.d, w = this.w, N = this.inputs, C2 = 2 * C;
+    const set = this.set, d = this.d, w = this.w, N = INPUTS, C2 = 2 * C;
     set[0] = ti;
-    set[1] = KINDS + (this.version.byLastKinds ? ti * 16 + (H[(n - 1) & 15] & 3) * 4 + (H[(n - 2) & 15] & 3) : ti);
+    set[1] = KINDS + ti * 16 + (H[(n - 1) & 15] & 3) * 4 + (H[(n - 2) & 15] & 3);
     for (let m = 0; m < 2; m++) {
       const o = set[m] * N;
       if (!this.wSet[set[m]]) {
@@ -317,7 +279,7 @@ class Model {
     p = p < 1 ? 1 : p > 65535 ? 65535 : p;
 
     const r = code(bit, p);
-    if (this.targets && positional) this.targets.decided(k, r);
+    if (positional) this.targets.decided(k, r);
     // The rates are powers of two, so err × rate / 65536 is exact and so is
     // its product with an input, which stays within 32 bits: truncating that
     // product and rounding off LEARN bits can be done in integers.
@@ -406,12 +368,10 @@ class Decoder {
 type Code = (bit: number, p: number) => number;
 
 function walk(code: Code, known: Dag | null): Dag {
-  // Files are written in the latest version. The decision after version 2's
-  // is room for a later one, as version 1's was: always 0 here, it costs
-  // 2^-16 of a bit, and a later version can announce itself with a 1.
-  const version = code(known ? 1 : 0, 1) ? V2 : V1;
-  if (version === V2 && code(0, 1)) raise('dagz: written by a later version of the format');
-  const model = new Model(version);
+  // Room for a later version of the format: always 0 here, it costs 2^-16 of
+  // a bit, and a later version can announce itself with a 1.
+  if (code(0, 1)) raise('dagz: written by a later version of the format');
+  const model = new Model();
   const nodes: [number, number][] = [[0, 0]];
   // A node's head: the token its leftmost chain starts at, and how many
   // arguments that chain applies it to.
@@ -430,13 +390,13 @@ function walk(code: Code, known: Dag | null): Dag {
     if (model.decide(code, 1, 0, 0, x !== null && written.has(x) ? 1 : 0)) {
       const i = x === null ? 0 : written.get(x)! - 1;
       const width = n > 1 ? (n - 1).toString(2).length : 1;
-      model.targets?.start(n);
+      model.targets.start(n);
       let v = 0;
       for (let k = width - 1; k >= 0; k--)
-        v = v * 2 + (version.skip && ((v * 2 + 1) << k) >= n ? 0 : model.decide(code, 2, k, v, (i >> k) & 1));
+        v = v * 2 + (((v * 2 + 1) << k) >= n ? 0 : model.decide(code, 2, k, v, (i >> k) & 1));
       if (v >= n) raise('dagz: reference to a node not yet written');
       model.record(REF);
-      model.targets?.end(v);
+      model.targets.end(v);
       token[v + 1] = v + 1; args[v + 1] = 0;
       result = v + 1;
       return;
