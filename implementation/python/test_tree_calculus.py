@@ -1,6 +1,6 @@
 '''
-Tests for the tree-calculus core (`tree_calculus`) and the single-step reducer
-(`stepper`). Run with:
+Tests for the tree-calculus core (`tree_calculus`), the single-step reducer
+(`stepper`) and the shared evaluator (`dag`). Run with:
 
     python -m unittest test_tree_calculus -v
 '''
@@ -9,7 +9,8 @@ import os
 import sys
 import unittest
 
-from tree_calculus import reduce, parse_term, format_term
+from tree_calculus import apply, reduce, parse_term, format_term, format_ternary
+import dag
 from stepper import (step, step_shrink_eager, step_shrink_pending, step_cheap_args, step_lookahead,
                      count_steps, trace_sampled)
 import stepper
@@ -187,6 +188,77 @@ class TreeCalculusTests(unittest.TestCase):
         nodes = node_count(term)
         self.assertEqual(dot.count(' -> '), nodes - 1)
         self.assertTrue(dot.startswith('digraph size_size {'))
+
+
+def dag_ref(t, lines, refs):
+    '''Name `t` in a DAG module, adding a line for each subtree not named yet.'''
+    if t not in refs:
+        ref = '△'
+        for child in t:
+            child = dag_ref(child, lines, refs)
+            lines.append(f'n{len(lines)} {ref} {child}')
+            ref = f'n{len(lines) - 1}'
+        refs[t] = ref
+    return refs[t]
+
+
+def nat_tree(n):
+    bits = []
+    while n:
+        bits.append(((),) if n & 1 else ()); n >>= 1
+    t = ()
+    for b in reversed(bits):
+        t = (b, t)
+    return t
+
+
+def list_tree(items):
+    t = ()
+    for x in reversed(items):
+        t = (x, t)
+    return t
+
+
+class DagTests(unittest.TestCase):
+    SMALL = [parse_term(s) for s in [
+        '△', '△ △', '△ △ △', '△ (△ △)', '△ (△ △) △', '△ (△ △ △)', '△ (△ △ △) △',
+        '△ (△ (△ △)) △', '△ (△ (△ △)) (△ △)', '△ (△ △ △) (△ △)', '△ (△ (△ △) △) △']]
+
+    def run_module(self, lines):
+        g = dag.Graph()
+        _, entry = g.read('\n'.join(lines))
+        return g, entry
+
+    def test_apply_agrees_with_reference(self):
+        for f in self.SMALL + [size]:
+            for x in self.SMALL:
+                lines, refs = [], {}
+                lines.append(f'r {dag_ref(f, lines, refs)} {dag_ref(x, lines, refs)}')
+                g, r = self.run_module(lines + ['r'])
+                self.assertEqual(g.ternary(r), format_ternary(apply(f, x)))
+
+    def test_shared_tree_agrees_with_its_unshared_form(self):
+        depth = 12
+        lines, refs = [], {}
+        lines.append(f'size {dag_ref(size, lines, refs)}')
+        lines.append('d0 △')
+        for i in range(depth):
+            lines += [f'e{i} △ d{i}', f'd{i + 1} e{i} d{i}']
+        lines += [f'r size d{depth}', 'r']
+        unshared = ()
+        for _ in range(depth):
+            unshared = (unshared, unshared)
+        g, r = self.run_module(lines)
+        self.assertEqual(g.ternary(r), format_ternary(apply(size, unshared)))
+        self.assertEqual(chain_length(apply(size, unshared)), 2 ** (depth + 1) - 1)
+
+    def test_formats(self):
+        text = 'hé'
+        lines, refs = [], {}
+        lines.append(dag_ref(list_tree([nat_tree(ord(c)) for c in text]), lines, refs))
+        g, r = self.run_module(lines)
+        self.assertEqual(dag.FORMATS['string'](g, r), 'hé\n'.encode())
+        self.assertEqual(dag.FORMATS['buffer'](g, r), bytes([104, 233]))
 
 
 if __name__ == '__main__':
