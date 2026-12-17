@@ -141,6 +141,9 @@ class Targets {
       for (let r = 0, c = this.count[q]; r < c; r++) { if ((t[r] >> k) & 1) w1 += w[r]; else w0 += w[r]; }
       let m0 = w0 * n + e * s0, m1 = w1 * n + e * s1;
       while (m0 + m1 >= 4294967296) { m0 = Math.floor(m0 / 2); m1 = Math.floor(m1 / 2); }
+      // With no weight left on either side (misses can halve away to 0 once
+      // every candidate is ruled out), the guess has nothing to say.
+      if (m0 + m1 === 0) { x[at + q] = 0; continue; }
       let p = Math.floor(65536 * m1 / (m0 + m1));
       p = p < 1 ? 1 : p > 65535 ? 65535 : p;
       x[at + q] = (STRETCH[p] * TARGET_SCALE) >> 8;
