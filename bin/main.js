@@ -465,6 +465,10 @@ var Targets = class {
         m0 = Math.floor(m0 / 2);
         m1 = Math.floor(m1 / 2);
       }
+      if (m0 + m1 === 0) {
+        x[at + q] = 0;
+        continue;
+      }
       let p = Math.floor(65536 * m1 / (m0 + m1));
       p = p < 1 ? 1 : p > 65535 ? 65535 : p;
       x[at + q] = STRETCH[p] * TARGET_SCALE >> 8;
