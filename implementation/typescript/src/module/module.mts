@@ -72,6 +72,13 @@ export interface ParseOptions {
 }
 
 
+export interface ExtractOptions {
+  /** Share a node only with one written the same way; see `canonicalize`. */
+  as_written?: boolean;
+  /** Evaluates a module: each of its names bound to its normal form. */
+  smallest?: (module: string) => string;
+}
+
 export class DagModule {
   /**
    * The module's lines, in order. Mutable on purpose: callers that need to
@@ -151,42 +158,22 @@ export class DagModule {
    * the walk may have finished an earlier binding of its name after its own,
    * and a three-word line names nothing once it is numbered.
    *
-   * With `values` — the extract reduced, as `reduce_canonicalize` writes it:
-   * the same names, each bound to its normal form — each definition goes out
-   * either as written or as its value, whichever leaves the whole smaller.
+   * With `smallest` — what evaluates a module, binding each of its names to
+   * its normal form — each definition goes out either as written or as its
+   * value, whichever leaves the whole smaller.
    * Neither wins throughout. A value unfolds the sharing its source had: a
    * whole compiler's is ten times its source. But a definition computed while
    * it is built is, as a value, only what was computed, without the program
    * that computed it. Both forms of a name mean the same tree, so any mix of
    * them does too, and where no value is smaller nothing changes.
    */
-  extract(symbols: string[], { as_written = false, values }: { as_written?: boolean, values?: DagModule } = {}): DagModule {
+  extract(symbols: string[], { as_written = false, smallest }: ExtractOptions = {}): DagModule {
     const definitions = new Map<Box, Line>();
     const latest = new Map<string, Box>();
     for (const line of this.lines) {
       if (line.length !== 2 && line.length !== 3) continue;
       definitions.set(line[0], line);
       latest.set(line[0].symbol, line[0]);
-    }
-    if (values) {
-      // Read back, as canonicalizing writes text rather than linking boxes.
-      const as_value = DagModule.parse(this.extract(symbols, { as_written }).toString())
-        .smaller_as_values(values, symbols);
-      const reduced = Definitions.of(values);
-      // A name inside a value stays one if it ships as a value too; otherwise
-      // the value it stands for takes its place, as the source would come
-      // along with the name.
-      const inside = (b: Box): Box => {
-        const name = reduced.names.get(b);
-        return name === undefined ? b : as_value.has(name) ? latest.get(name)! : inside(reduced.targets.get(name)!);
-      };
-      let n = 0;
-      for (const [head, line] of reduced.forks) {
-        head.symbol = String(n++); // was a label, which would be kept
-        definitions.set(head, [head, inside(line[1]), inside(line[2])]);
-      }
-      for (const name of as_value)
-        definitions.set(latest.get(name)!, [latest.get(name)!, inside(reduced.targets.get(name)!)]);
     }
     const names = [...new Set(symbols)].sort();
     const roots = names.map(name => {
@@ -196,33 +183,57 @@ export class DagModule {
       return root;
     });
 
-    const kept = new DagModule();
-    const reached = new Set<Box>();
-    for (const root of roots) {
-      if (reached.has(root)) continue;
-      reached.add(root);
-      // Depth first, by hand: a definition can sit thousands of references deep.
-      const stack = [{ line: definitions.get(root)!, next: 1 }];
-      while (stack.length) {
-        const top = stack[stack.length - 1];
-        if (top.next === top.line.length) {
-          kept.lines.push(top.line);
-          stack.pop();
-          continue;
+    const cut = (): DagModule => {
+      const kept = new DagModule();
+      const reached = new Set<Box>();
+      for (const root of roots) {
+        if (reached.has(root)) continue;
+        reached.add(root);
+        // Depth first, by hand: a definition can sit thousands of references deep.
+        const stack = [{ line: definitions.get(root)!, next: 1 }];
+        while (stack.length) {
+          const top = stack[stack.length - 1];
+          if (top.next === top.line.length) {
+            kept.lines.push(top.line);
+            stack.pop();
+            continue;
+          }
+          const child = top.line[top.next++];
+          const line = definitions.get(child);
+          if (!line || reached.has(child)) continue;
+          reached.add(child);
+          stack.push({ line, next: 1 });
         }
-        const child = top.line[top.next++];
-        const line = definitions.get(child);
-        if (!line || reached.has(child)) continue;
-        reached.add(child);
-        stack.push({ line, next: 1 });
       }
-    }
 
-    roots.forEach((root, i) => kept.lines.push([box(names[i]), root]));
-    // A DAG ends in the name of its value; a set of them has none, so it ends
-    // in nothing and is read as a library.
-    if (roots.length === 1) kept.lines.push([roots[0]]);
-    return kept.canonicalize({ as_written });
+      roots.forEach((root, i) => kept.lines.push([box(names[i]), root]));
+      // A DAG ends in the name of its value; a set of them has none, so it ends
+      // in nothing and is read as a library.
+      if (roots.length === 1) kept.lines.push([roots[0]]);
+      return kept.canonicalize({ as_written });
+    };
+    if (!smallest) return cut();
+
+    // Read back, as canonicalizing writes text rather than linking boxes.
+    const written = cut().toString();
+    const values = DagModule.parse(smallest(written));
+    const as_value = DagModule.parse(written).smaller_as_values(values, names);
+    const evaluated = Definitions.of(values);
+    // A name inside a value stays one if it ships as a value too; otherwise
+    // the value it stands for takes its place, as the source would come along
+    // with the name.
+    const inside = (b: Box): Box => {
+      const name = evaluated.names.get(b);
+      return name === undefined ? b : as_value.has(name) ? latest.get(name)! : inside(evaluated.targets.get(name)!);
+    };
+    let n = 0;
+    for (const [head, line] of evaluated.forks) {
+      head.symbol = String(n++); // a dump's own spelling, which would read as a name
+      definitions.set(head, [head, inside(line[1]), inside(line[2])]);
+    }
+    for (const name of as_value)
+      definitions.set(latest.get(name)!, [latest.get(name)!, inside(evaluated.targets.get(name)!)]);
+    return cut();
   }
 
   /**
@@ -245,7 +256,8 @@ export class DagModule {
     // shared as canonicalizing shares them: by what a node is, not by how it
     // was written.
     const ids = new Map<string, number>();
-    const size = (): number => {
+    // Counting stops past `limit`: past it, the exact figure is not asked.
+    const size = (from: string[] = roots, limit = Infinity): number => {
       const at_fork = new Map<Box, number>(), at_name = new Map<string, number>();
       const counted = new Set<number>();
       type Ref = { name: string } | { box: Box, in: Definitions };
@@ -264,7 +276,7 @@ export class DagModule {
         return [of(line[1], r.in), of(line[2], r.in)];
       };
       // Depth first, by hand: a definition can sit thousands of references deep.
-      const stack: Ref[] = roots.map(name => ({ name }));
+      const stack: Ref[] = from.map(name => ({ name }));
       while (stack.length) {
         const top = stack[stack.length - 1];
         if (id(top) !== undefined) { stack.pop(); continue; }
@@ -277,6 +289,7 @@ export class DagModule {
         let i = ids.get(key);
         if (i === undefined) ids.set(key, i = ids.size + 1);
         counted.add(i);
+        if (counted.size > limit) break;
         at_fork.set(top.box, i);
       }
       return counted.size;
@@ -286,7 +299,16 @@ export class DagModule {
     // sorted order among equals. Taking the first that shrinks it at all gets
     // stuck: an early switch can save less than a later one would, and leave
     // the later one nothing to save.
-    const switchable = [...written.targets.keys()].filter(name => reduced.targets.has(name)).sort();
+    // Only a name whose value alone is smaller than its definition alone, with
+    // everything that is built from, is worth trying.
+    const alone = (name: string) => {
+      const as_written = size([name]);
+      as_value.add(name);
+      const evaluated = size([name], as_written);
+      as_value.delete(name);
+      return evaluated < as_written;
+    };
+    const switchable = [...written.targets.keys()].filter(name => reduced.targets.has(name) && alone(name)).sort();
     const flip = (name: string) => as_value.has(name) ? as_value.delete(name) : as_value.add(name);
     for (let best = size(); ;) {
       let pick: string | null = null;

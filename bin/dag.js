@@ -936,16 +936,16 @@ var DagModule = class _DagModule {
    * the walk may have finished an earlier binding of its name after its own,
    * and a three-word line names nothing once it is numbered.
    *
-   * With `values` — the extract reduced, as `reduce_canonicalize` writes it:
-   * the same names, each bound to its normal form — each definition goes out
-   * either as written or as its value, whichever leaves the whole smaller.
+   * With `smallest` — what evaluates a module, binding each of its names to
+   * its normal form — each definition goes out either as written or as its
+   * value, whichever leaves the whole smaller.
    * Neither wins throughout. A value unfolds the sharing its source had: a
    * whole compiler's is ten times its source. But a definition computed while
    * it is built is, as a value, only what was computed, without the program
    * that computed it. Both forms of a name mean the same tree, so any mix of
    * them does too, and where no value is smaller nothing changes.
    */
-  extract(symbols, { as_written = false, values } = {}) {
+  extract(symbols, { as_written = false, smallest } = {}) {
     const definitions = /* @__PURE__ */ new Map();
     const latest = /* @__PURE__ */ new Map();
     for (const line of this.lines) {
@@ -953,21 +953,6 @@ var DagModule = class _DagModule {
         continue;
       definitions.set(line[0], line);
       latest.set(line[0].symbol, line[0]);
-    }
-    if (values) {
-      const as_value = _DagModule.parse(this.extract(symbols, { as_written }).toString()).smaller_as_values(values, symbols);
-      const reduced2 = Definitions.of(values);
-      const inside = (b) => {
-        const name = reduced2.names.get(b);
-        return name === void 0 ? b : as_value.has(name) ? latest.get(name) : inside(reduced2.targets.get(name));
-      };
-      let n = 0;
-      for (const [head, line] of reduced2.forks) {
-        head.symbol = String(n++);
-        definitions.set(head, [head, inside(line[1]), inside(line[2])]);
-      }
-      for (const name of as_value)
-        definitions.set(latest.get(name), [latest.get(name), inside(reduced2.targets.get(name))]);
     }
     const names = [...new Set(symbols)].sort();
     const roots = names.map((name) => {
@@ -978,32 +963,52 @@ var DagModule = class _DagModule {
         throw new Error(`unknown symbol: ${name}`);
       return root;
     });
-    const kept = new _DagModule();
-    const reached = /* @__PURE__ */ new Set();
-    for (const root of roots) {
-      if (reached.has(root))
-        continue;
-      reached.add(root);
-      const stack = [{ line: definitions.get(root), next: 1 }];
-      while (stack.length) {
-        const top = stack[stack.length - 1];
-        if (top.next === top.line.length) {
-          kept.lines.push(top.line);
-          stack.pop();
+    const cut = () => {
+      const kept = new _DagModule();
+      const reached = /* @__PURE__ */ new Set();
+      for (const root of roots) {
+        if (reached.has(root))
           continue;
+        reached.add(root);
+        const stack = [{ line: definitions.get(root), next: 1 }];
+        while (stack.length) {
+          const top = stack[stack.length - 1];
+          if (top.next === top.line.length) {
+            kept.lines.push(top.line);
+            stack.pop();
+            continue;
+          }
+          const child = top.line[top.next++];
+          const line = definitions.get(child);
+          if (!line || reached.has(child))
+            continue;
+          reached.add(child);
+          stack.push({ line, next: 1 });
         }
-        const child = top.line[top.next++];
-        const line = definitions.get(child);
-        if (!line || reached.has(child))
-          continue;
-        reached.add(child);
-        stack.push({ line, next: 1 });
       }
+      roots.forEach((root, i) => kept.lines.push([box(names[i]), root]));
+      if (roots.length === 1)
+        kept.lines.push([roots[0]]);
+      return kept.canonicalize({ as_written });
+    };
+    if (!smallest)
+      return cut();
+    const written = cut().toString();
+    const values = _DagModule.parse(smallest(written));
+    const as_value = _DagModule.parse(written).smaller_as_values(values, names);
+    const evaluated3 = Definitions.of(values);
+    const inside = (b) => {
+      const name = evaluated3.names.get(b);
+      return name === void 0 ? b : as_value.has(name) ? latest.get(name) : inside(evaluated3.targets.get(name));
+    };
+    let n = 0;
+    for (const [head, line] of evaluated3.forks) {
+      head.symbol = String(n++);
+      definitions.set(head, [head, inside(line[1]), inside(line[2])]);
     }
-    roots.forEach((root, i) => kept.lines.push([box(names[i]), root]));
-    if (roots.length === 1)
-      kept.lines.push([roots[0]]);
-    return kept.canonicalize({ as_written });
+    for (const name of as_value)
+      definitions.set(latest.get(name), [latest.get(name), inside(evaluated3.targets.get(name))]);
+    return cut();
   }
   /**
    * Which names of this extract to ship as their value in `values` rather than
@@ -1022,7 +1027,7 @@ var DagModule = class _DagModule {
     const as_value = /* @__PURE__ */ new Set();
     const chosen = (name) => as_value.has(name) ? reduced2 : written;
     const ids = /* @__PURE__ */ new Map();
-    const size = () => {
+    const size = (from = roots, limit = Infinity) => {
       const at_fork = /* @__PURE__ */ new Map(), at_name = /* @__PURE__ */ new Map();
       const counted = /* @__PURE__ */ new Set();
       const of6 = (b, d) => {
@@ -1042,7 +1047,7 @@ var DagModule = class _DagModule {
         const line = r.in.forks.get(r.box) ?? raise(`${r.box.symbol} is not defined here`);
         return [of6(line[1], r.in), of6(line[2], r.in)];
       };
-      const stack = roots.map((name) => ({ name }));
+      const stack = from.map((name) => ({ name }));
       while (stack.length) {
         const top = stack[stack.length - 1];
         if (id(top) !== void 0) {
@@ -1065,11 +1070,20 @@ var DagModule = class _DagModule {
         if (i === void 0)
           ids.set(key, i = ids.size + 1);
         counted.add(i);
+        if (counted.size > limit)
+          break;
         at_fork.set(top.box, i);
       }
       return counted.size;
     };
-    const switchable = [...written.targets.keys()].filter((name) => reduced2.targets.has(name)).sort();
+    const alone = (name) => {
+      const as_written = size([name]);
+      as_value.add(name);
+      const evaluated3 = size([name], as_written);
+      as_value.delete(name);
+      return evaluated3 < as_written;
+    };
+    const switchable = [...written.targets.keys()].filter((name) => reduced2.targets.has(name) && alone(name)).sort();
     const flip = (name) => as_value.has(name) ? as_value.delete(name) : as_value.add(name);
     for (let best = size(); ; ) {
       let pick = null;
@@ -1924,7 +1938,12 @@ function environment2(e, text, _ = {}) {
   get.reduce = (text2) => of_answer(reduced(path(), "dag", text2));
   return get;
 }
-var native2 = native() ? { transformer: transformer2, environment: environment2 } : null;
+function evaluated(text) {
+  if (!eager())
+    raise("evaluating a whole module needs TREE_CALCULUS_RUNNER=eager");
+  return ask(loadable(text, "module.dag")(), "dump").toString("utf8");
+}
+var native2 = native() ? { transformer: transformer2, environment: environment2, evaluated } : null;
 
 // src/format/file.mjs
 var PLAUSIBLE_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]*\.[a-zA-Z0-9]+$/;
@@ -1958,6 +1977,7 @@ function to_file(e, x) {
 // src/main-dag.mjs
 var environment3 = native2?.environment ?? environment;
 var transformer3 = native2?.transformer ?? transformer;
+var evaluated2 = native2?.evaluated ?? ((_) => raise("--smallest needs TREE_CALCULUS_RUNNER=eager"));
 var USAGE = `Usage: dag <command> [options] [file...]
 
 Commands:
@@ -1973,9 +1993,7 @@ Commands:
                           DAG naming them. Several share what they share. It
                           comes out canonical, numbered by a walk from the
                           symbols, so from 'link' output it depends only on what
-                          they are built from. With --values, each definition
-                          goes out as written or as its value, whichever leaves
-                          the whole smaller.
+                          they are built from.
   eval [file]             Evaluate a module and print one of its symbols.
   interface [file]        List what a module exports and what it needs.
   dagz [file]             The DAG a dagz file (a compressed DAG) denotes,
@@ -1990,8 +2008,9 @@ Options:
   --except <regex>        The same, by what they are not.
   --format <f>            Output format for 'eval': ${Object.keys(formatters).join(", ")}.
                           Defaults to term.
-  --values <file>         The extract, reduced (reduce_canonicalize): the values
-                          'extract' may ship in place of definitions.
+  --smallest              'extract' ships each definition as written or as
+                          evaluated, whichever leaves the whole smaller. Needs
+                          TREE_CALCULUS_RUNNER=eager.
   --as-written            'canonicalize' and 'extract' share a node only with one
                           written the same way, so nodes built through different
                           names stay apart, each attributed to the name it was
@@ -2004,7 +2023,7 @@ function parse_args(argv) {
   if (!COMMANDS.includes(command))
     raise(`expected one of ${COMMANDS.join(", ")}, got ${command}`);
   const files = [];
-  const options = { symbols: [], format: "term", as_written: false };
+  const options = { symbols: [], format: "term", as_written: false, smallest: false };
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i];
     const value = () => i + 1 < argv.length ? argv[++i] : raise(`${arg} needs a value`);
@@ -2020,8 +2039,8 @@ function parse_args(argv) {
       options.format = value();
     else if (arg === "--as-written")
       options.as_written = true;
-    else if (arg === "--values")
-      options.values = value();
+    else if (arg === "--smallest")
+      options.smallest = true;
     else if (arg.startsWith("--"))
       raise(`unrecognized option ${arg}`);
     else
@@ -2065,8 +2084,8 @@ function run(command, files, options) {
     }
     case "extract": {
       const module2 = DagModule.parse(read_input(files));
-      const values = options.values === void 0 ? void 0 : DagModule.parse(read(options.values));
-      return utf8(module2.extract(selected(module2, options), { as_written: options.as_written, values }).toString());
+      const smallest = options.smallest ? evaluated2 : void 0;
+      return utf8(module2.extract(selected(module2, options), { as_written: options.as_written, smallest }).toString());
     }
     case "eval": {
       const text = read_input(files);

@@ -18,6 +18,7 @@ import { to_dag as dagz_to_dag } from "./format/dagz.mjs";
 // ./runner/native.mts for what opts in and why it is not the default.
 export const environment = native?.environment ?? environment_js;
 export const transformer = native?.transformer ?? transformer_js;
+const evaluated = native?.evaluated ?? ((_: string): string => raise('--smallest needs TREE_CALCULUS_RUNNER=eager'));
 
 // Library exports — the pieces a language's own build tool needs in order to
 // drive this in process rather than through the command line.
@@ -47,9 +48,7 @@ Commands:
                           DAG naming them. Several share what they share. It
                           comes out canonical, numbered by a walk from the
                           symbols, so from 'link' output it depends only on what
-                          they are built from. With --values, each definition
-                          goes out as written or as its value, whichever leaves
-                          the whole smaller.
+                          they are built from.
   eval [file]             Evaluate a module and print one of its symbols.
   interface [file]        List what a module exports and what it needs.
   dagz [file]             The DAG a dagz file (a compressed DAG) denotes,
@@ -64,8 +63,9 @@ Options:
   --except <regex>        The same, by what they are not.
   --format <f>            Output format for 'eval': ${Object.keys(formatters).join(', ')}.
                           Defaults to term.
-  --values <file>         The extract, reduced (reduce_canonicalize): the values
-                          'extract' may ship in place of definitions.
+  --smallest              'extract' ships each definition as written or as
+                          evaluated, whichever leaves the whole smaller. Needs
+                          TREE_CALCULUS_RUNNER=eager.
   --as-written            'canonicalize' and 'extract' share a node only with one
                           written the same way, so nodes built through different
                           names stay apart, each attributed to the name it was
@@ -80,7 +80,7 @@ interface Options {
   except?: string;
   format: string;
   as_written: boolean;
-  values?: string;
+  smallest: boolean;
 }
 
 const COMMANDS = ['link', 'canonicalize', 'qualify', 'extract', 'eval', 'interface', 'dagz'];
@@ -90,7 +90,7 @@ function parse_args(argv: string[]): { command: string, files: string[], options
   if (!COMMANDS.includes(command)) raise(`expected one of ${COMMANDS.join(', ')}, got ${command}`);
 
   const files: string[] = [];
-  const options: Options = { symbols: [], format: 'term', as_written: false };
+  const options: Options = { symbols: [], format: 'term', as_written: false, smallest: false };
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i];
     const value = () => i + 1 < argv.length ? argv[++i] : raise(`${arg} needs a value`);
@@ -100,7 +100,7 @@ function parse_args(argv: string[]): { command: string, files: string[], options
     else if (arg === '--except') options.except = value();
     else if (arg === '--format') options.format = value();
     else if (arg === '--as-written') options.as_written = true;
-    else if (arg === '--values') options.values = value();
+    else if (arg === '--smallest') options.smallest = true;
     else if (arg.startsWith('--')) raise(`unrecognized option ${arg}`);
     else files.push(arg);
   }
@@ -158,8 +158,8 @@ function run(command: string, files: string[], options: Options): Uint8Array {
 
     case 'extract': {
       const module = DagModule.parse(read_input(files));
-      const values = options.values === undefined ? undefined : DagModule.parse(read(options.values));
-      return utf8(module.extract(selected(module, options), { as_written: options.as_written, values }).toString());
+      const smallest = options.smallest ? evaluated : undefined;
+      return utf8(module.extract(selected(module, options), { as_written: options.as_written, smallest }).toString());
     }
 
     case 'eval': {
