@@ -29,6 +29,8 @@
 // what makes shadowing work — and what lets `qualify` rename a definition and
 // all of its references by writing to a single object.
 
+import { raise } from "../common.mjs";
+
 export const LEAF = '△';
 
 /** A binding site. References share the box of the definition they resolve to. */
@@ -148,14 +150,43 @@ export class DagModule {
    * never read back from text, and each symbol is named again at the end —
    * the walk may have finished an earlier binding of its name after its own,
    * and a three-word line names nothing once it is numbered.
+   *
+   * With `values` — the extract reduced, as `reduce_canonicalize` writes it:
+   * the same names, each bound to its normal form — each definition goes out
+   * either as written or as its value, whichever leaves the whole smaller.
+   * Neither wins throughout. A value unfolds the sharing its source had: a
+   * whole compiler's is ten times its source. But a definition computed while
+   * it is built is, as a value, only what was computed, without the program
+   * that computed it. Both forms of a name mean the same tree, so any mix of
+   * them does too, and where no value is smaller nothing changes.
    */
-  extract(symbols: string[], { as_written = false }: { as_written?: boolean } = {}): DagModule {
+  extract(symbols: string[], { as_written = false, values }: { as_written?: boolean, values?: DagModule } = {}): DagModule {
     const definitions = new Map<Box, Line>();
     const latest = new Map<string, Box>();
     for (const line of this.lines) {
       if (line.length !== 2 && line.length !== 3) continue;
       definitions.set(line[0], line);
       latest.set(line[0].symbol, line[0]);
+    }
+    if (values) {
+      // Read back, as canonicalizing writes text rather than linking boxes.
+      const as_value = DagModule.parse(this.extract(symbols, { as_written }).toString())
+        .smaller_as_values(values, symbols);
+      const reduced = Definitions.of(values);
+      // A name inside a value stays one if it ships as a value too; otherwise
+      // the value it stands for takes its place, as the source would come
+      // along with the name.
+      const inside = (b: Box): Box => {
+        const name = reduced.names.get(b);
+        return name === undefined ? b : as_value.has(name) ? latest.get(name)! : inside(reduced.targets.get(name)!);
+      };
+      let n = 0;
+      for (const [head, line] of reduced.forks) {
+        head.symbol = String(n++); // was a label, which would be kept
+        definitions.set(head, [head, inside(line[1]), inside(line[2])]);
+      }
+      for (const name of as_value)
+        definitions.set(latest.get(name)!, [latest.get(name)!, inside(reduced.targets.get(name)!)]);
     }
     const names = [...new Set(symbols)].sort();
     const roots = names.map(name => {
@@ -192,6 +223,84 @@ export class DagModule {
     // in nothing and is read as a library.
     if (roots.length === 1) kept.lines.push([roots[0]]);
     return kept.canonicalize({ as_written });
+  }
+
+  /**
+   * Which names of this extract to ship as their value in `values` rather than
+   * as written, so that `symbols` and what they are built from come out
+   * smallest. Found greedily: starting from every definition as written, names
+   * switch form one at a time while a switch makes the whole smaller. Size is
+   * distinct nodes, so what the forms share counts once, and a definition only
+   * a switched one used is no longer counted.
+   */
+  private smaller_as_values(values: DagModule, symbols: string[]): Set<string> {
+    const roots = [...new Set(symbols)].sort();
+    const written = Definitions.of(this), reduced = Definitions.of(values);
+    for (const name of roots)
+      if (!written.targets.has(name)) throw new Error(`unknown symbol: ${name}`);
+    const as_value = new Set<string>();
+    const chosen = (name: string) => as_value.has(name) ? reduced : written;
+
+    // Distinct nodes the trees `roots` mean take under the current choice,
+    // shared as canonicalizing shares them: by what a node is, not by how it
+    // was written.
+    const ids = new Map<string, number>();
+    const size = (): number => {
+      const at_fork = new Map<Box, number>(), at_name = new Map<string, number>();
+      const counted = new Set<number>();
+      type Ref = { name: string } | { box: Box, in: Definitions };
+      // A name inside a value whose source ships would bring that along.
+      const of = (b: Box, d: Definitions): Ref => {
+        const name = d.names.get(b);
+        if (name === undefined) return { box: b, in: d };
+        if (d === reduced && !as_value.has(name)) return of(d.targets.get(name)!, d);
+        return { name };
+      };
+      const id = (r: Ref): number | undefined =>
+        'name' in r ? at_name.get(r.name) : r.box.symbol === LEAF ? 0 : at_fork.get(r.box);
+      const children = (r: Ref): Ref[] => {
+        if ('name' in r) { const d = chosen(r.name); return [of(d.targets.get(r.name)!, d)]; }
+        const line = r.in.forks.get(r.box) ?? raise(`${r.box.symbol} is not defined here`);
+        return [of(line[1], r.in), of(line[2], r.in)];
+      };
+      // Depth first, by hand: a definition can sit thousands of references deep.
+      const stack: Ref[] = roots.map(name => ({ name }));
+      while (stack.length) {
+        const top = stack[stack.length - 1];
+        if (id(top) !== undefined) { stack.pop(); continue; }
+        const below = children(top);
+        const pending = below.filter(c => id(c) === undefined);
+        if (pending.length) { stack.push(...pending); continue; }
+        stack.pop();
+        if ('name' in top) { at_name.set(top.name, id(below[0])!); continue; }
+        const key = below.map(c => id(c)).join(' ');
+        let i = ids.get(key);
+        if (i === undefined) ids.set(key, i = ids.size + 1);
+        counted.add(i);
+        at_fork.set(top.box, i);
+      }
+      return counted.size;
+    };
+
+    // Each round makes the one switch that shrinks the whole most, the first in
+    // sorted order among equals. Taking the first that shrinks it at all gets
+    // stuck: an early switch can save less than a later one would, and leave
+    // the later one nothing to save.
+    const switchable = [...written.targets.keys()].filter(name => reduced.targets.has(name)).sort();
+    const flip = (name: string) => as_value.has(name) ? as_value.delete(name) : as_value.add(name);
+    for (let best = size(); ;) {
+      let pick: string | null = null;
+      for (const name of switchable) {
+        flip(name);
+        const now = size();
+        flip(name);
+        if (now < best) { best = now; pick = name; }
+      }
+      if (pick === null) break;
+      flip(pick);
+    }
+
+    return as_value;
   }
 
   /**
@@ -449,5 +558,27 @@ export class DagModule {
     }
 
     return out;
+  }
+}
+
+/** A module's definitions, by what defines them: forks by head, names by name. */
+class Definitions {
+  forks = new Map<Box, Line>();
+  names = new Map<Box, string>();
+  targets = new Map<string, Box>();
+
+  static of(module: DagModule): Definitions {
+    const d = new Definitions();
+    for (const line of module.lines) {
+      if (line.length === 3) d.forks.set(line[0], line);
+      else if (line.length === 2) {
+        // Bound twice, a name would mean two things, which `canonicalize`
+        // writes only for a module that rebinds it: never an extract.
+        if (d.targets.has(line[0].symbol)) raise(`${line[0].symbol} is bound twice`);
+        d.names.set(line[0], line[0].symbol);
+        d.targets.set(line[0].symbol, line[1]);
+      }
+    }
+    return d;
   }
 }

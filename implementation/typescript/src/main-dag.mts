@@ -47,7 +47,9 @@ Commands:
                           DAG naming them. Several share what they share. It
                           comes out canonical, numbered by a walk from the
                           symbols, so from 'link' output it depends only on what
-                          they are built from.
+                          they are built from. With --values, each definition
+                          goes out as written or as its value, whichever leaves
+                          the whole smaller.
   eval [file]             Evaluate a module and print one of its symbols.
   interface [file]        List what a module exports and what it needs.
   dagz [file]             The DAG a dagz file (a compressed DAG) denotes,
@@ -62,6 +64,8 @@ Options:
   --except <regex>        The same, by what they are not.
   --format <f>            Output format for 'eval': ${Object.keys(formatters).join(', ')}.
                           Defaults to term.
+  --values <file>         The extract, reduced (reduce_canonicalize): the values
+                          'extract' may ship in place of definitions.
   --as-written            'canonicalize' and 'extract' share a node only with one
                           written the same way, so nodes built through different
                           names stay apart, each attributed to the name it was
@@ -76,6 +80,7 @@ interface Options {
   except?: string;
   format: string;
   as_written: boolean;
+  values?: string;
 }
 
 const COMMANDS = ['link', 'canonicalize', 'qualify', 'extract', 'eval', 'interface', 'dagz'];
@@ -95,6 +100,7 @@ function parse_args(argv: string[]): { command: string, files: string[], options
     else if (arg === '--except') options.except = value();
     else if (arg === '--format') options.format = value();
     else if (arg === '--as-written') options.as_written = true;
+    else if (arg === '--values') options.values = value();
     else if (arg.startsWith('--')) raise(`unrecognized option ${arg}`);
     else files.push(arg);
   }
@@ -112,6 +118,23 @@ function last_symbol(text: string): string {
     if (words.length) last = words[0];
   }
   return last ?? raise('module is empty; nothing to evaluate');
+}
+
+/** The symbols --symbol, --matching and --except name, of those `module` defines. */
+function selected(module: DagModule, options: Options): string[] {
+  // Only named definitions; an id is reachable through the lines using it.
+  const named = () => [...new Set(module.lines
+    .filter(line => line.length > 1 && is_symbol_name(line[0].symbol))
+    .map(line => line[0].symbol))];
+  const by_pattern = (pattern: string | undefined, wanted: boolean) =>
+    pattern === undefined ? [] :
+      named().filter(name => new RegExp(pattern).test(name) === wanted);
+  const symbols = [...new Set([
+    ...options.symbols,
+    ...by_pattern(options.matching, true),
+    ...by_pattern(options.except, false),
+  ])];
+  return symbols.length ? symbols : raise('needs --symbol, --matching or --except');
 }
 
 function run(command: string, files: string[], options: Options): Uint8Array {
@@ -135,20 +158,8 @@ function run(command: string, files: string[], options: Options): Uint8Array {
 
     case 'extract': {
       const module = DagModule.parse(read_input(files));
-      // Only named definitions; an id is reachable through the lines using it.
-      const named = () => [...new Set(module.lines
-        .filter(line => line.length > 1 && is_symbol_name(line[0].symbol))
-        .map(line => line[0].symbol))];
-      const by_pattern = (pattern: string | undefined, wanted: boolean) =>
-        pattern === undefined ? [] :
-          named().filter(name => new RegExp(pattern).test(name) === wanted);
-      const symbols = [...new Set([
-        ...options.symbols,
-        ...by_pattern(options.matching, true),
-        ...by_pattern(options.except, false),
-      ])];
-      if (!symbols.length) raise('extract needs --symbol, --matching or --except');
-      return utf8(module.extract(symbols, { as_written: options.as_written }).toString());
+      const values = options.values === undefined ? undefined : DagModule.parse(read(options.values));
+      return utf8(module.extract(selected(module, options), { as_written: options.as_written, values }).toString());
     }
 
     case 'eval': {
