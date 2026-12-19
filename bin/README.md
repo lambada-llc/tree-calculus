@@ -53,7 +53,7 @@ where `<param>` is one of
 * A flag that modifies how subsequent trees are parsed or printed.
   * `-bool`, `-nat`, `-string` follow the conventions for representing data described [here](../conventions/).
   * `-ternary`, `-term`, `-dag` follow the conventions for representing trees described [here](../conventions/).
-  * `-dagz` reads a [compressed DAG](../conventions/#compressed-dags-dagz), from a file (`-dagz -file program.dagz`). It is read-only.
+  * `-dagz` reads a [compressed DAG](../conventions/#compressed-dags-dagz), from a file (`-dagz -file program.dagz`). It is read-only here: a tree does not say what is shared, so `dag.js compress` writes one from a DAG instead.
   * `-infer` tries to guess which of the above formats are used. This is the default behavior as long as no explicit format has been specified. However, this has potential to be quite confusing, so explicitly passing formats is strongly recommended.
   * `-file` is orthogonal to all other flags in that it does not update the expected format, but merely causes the next tree (and only the next one) to be read from a file rather than directly from the command line.
 * A tree that is either program or argument to said program.
@@ -77,6 +77,7 @@ A file argument of `-`, or no file at all, reads stdin; results go to stdout.
 | `eval [file]` | Evaluate a module and print one of its symbols. |
 | `interface [file]` | List what a module exports and what it needs. |
 | `dagz [file]` | The DAG a [dagz](../conventions/#compressed-dags-dagz) file denotes, unreduced, named `main`. |
+| `compress [file]` | The [dagz](../conventions/#compressed-dags-dagz) file of the value a DAG ends on, as `extract` writes it, sharing exactly what the DAG shares. Names are dropped. |
 
 | Option | |
 | --- | --- |
@@ -119,6 +120,10 @@ $ TREE_CALCULUS_RUNNER=eager ./dag.js extract --smallest --symbol Bool.not linke
 
 # What does a module need from elsewhere?
 $ ./dag.js interface .nat.dag | grep '^import'
+
+# One symbol, compressed, and read back:
+$ ./dag.js extract --symbol Bool.not linked.dag | ./dag.js compress > not.dagz
+$ ./main.js -dagz -file not.dagz -bool true -bool
 
 # A dagz file, evaluated by the native runner rather than in Node:
 $ ./dag.js dagz program.dagz | TREE_CALCULUS_RUNNER=eager ./dag.js eval --format string

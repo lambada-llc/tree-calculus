@@ -62,6 +62,7 @@ function test_dagz() {
     assert_equal(dagz.to_dag(bytes), dagz.to_dag(dagz.encode(dagz.decode(bytes))), `${test_case}: DAG round-trips`);
     assert_equal_tree(expected, dagz.of(e, bytes), test_case);
     assert_equal_tree(expected, formatter_dag.of(e, dagz.to_dag(bytes)), `${test_case}, via the DAG`);
+    assert_equal(dagz.to_dag(bytes), dagz.to_dag(dagz.of_dag(dagz.to_dag(bytes))), `${test_case}: the DAG compresses back`);
   };
   // I = △ (△ K) K with K = △ △, written once and used twice.
   const I: [number, number][] = [[0, 0], [0, 0], [0, 1], [0, 2], [3, 1]];
