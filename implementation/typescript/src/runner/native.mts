@@ -364,14 +364,18 @@ function loadable(text: string, name: string): () => string {
 function transformer<TTree>(
   _: Evaluator<TTree>,
   program: string,
+  args: string[] = [],
 ): (input: string) => string {
   const path = loadable(program, 'program.dag');
   const symbol = once(() => terminator(program));
   return memoize((input: string) => {
-    const argument = bound(path(), '~input', input);
-    return reduced(path(), 'string', `~result ${symbol()} ${argument}\n~result\n`)
+    // Each application is a line of its own, named ~app<i>, the last one the
+    // value asked for.
+    const applied = [...args.map((arg, i) => bound(path(), `~arg${i}`, arg)), bound(path(), '~input', input)]
+      .map((arg, i) => `~app${i} ${i ? `~app${i - 1}` : symbol()} ${arg}`);
+    return reduced(path(), 'string', `${applied.join('\n')}\n~app${applied.length - 1}\n`)
       .toString('utf8');
-  }, program);
+  }, program, args);
 }
 
 /** `environment`, reducing each symbol natively and reading the value back as a DAG. */

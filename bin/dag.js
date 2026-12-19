@@ -1702,11 +1702,11 @@ function store(name) {
 }
 
 // src/module/transform.mjs
-function memoize(run2, program) {
+function memoize(run2, program, args = []) {
   const kept = store(TRANSFORM_STORE);
   if (!kept)
     return run2;
-  const program_key = text_key(program).toString("hex");
+  const program_key = text_key(program + args.map((a) => "\n" + JSON.stringify(a)).join("")).toString("hex");
   return (input) => {
     const key = (0, import_crypto2.createHash)("sha256").update(`${program_key}
 ${input}`).digest();
@@ -1718,13 +1718,13 @@ ${input}`).digest();
     return output;
   };
 }
-function transformer(e, program) {
+function transformer(e, program, args = []) {
   const m2 = marshal(e);
   let tree = null;
   return memoize((input) => {
-    tree ?? (tree = dag_default.of(e, program));
+    tree ?? (tree = args.reduce((f, arg) => e.apply(f, m2.of_string(arg)), dag_default.of(e, program)));
     return m2.to_string(e.apply(tree, m2.of_string(input)));
-  }, program);
+  }, program, args);
 }
 
 // src/runner/native.mjs
@@ -1988,15 +1988,15 @@ function loadable(text, name) {
     return final;
   });
 }
-function transformer2(_, program) {
+function transformer2(_, program, args = []) {
   const path = loadable(program, "program.dag");
   const symbol = once(() => terminator(program));
   return memoize((input) => {
-    const argument = bound(path(), "~input", input);
-    return reduced(path(), "string", `~result ${symbol()} ${argument}
-~result
+    const applied = [...args.map((arg, i) => bound(path(), `~arg${i}`, arg)), bound(path(), "~input", input)].map((arg, i) => `~app${i} ${i ? `~app${i - 1}` : symbol()} ${arg}`);
+    return reduced(path(), "string", `${applied.join("\n")}
+~app${applied.length - 1}
 `).toString("utf8");
-  }, program);
+  }, program, args);
 }
 function environment2(e, text, _ = {}) {
   const path = loadable(text, "module.dag");
