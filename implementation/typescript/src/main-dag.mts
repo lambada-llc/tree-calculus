@@ -10,7 +10,7 @@ import { environment as environment_js } from "./module/env.mjs";
 import { link, interface_of } from "./module/link.mjs";
 import { transformer as transformer_js } from "./module/transform.mjs";
 import { native } from "./runner/native.mjs";
-import { to_dag as dagz_to_dag } from "./format/dagz.mjs";
+import { to_dag as dagz_to_dag, of_dag as dagz_of_dag } from "./format/dagz.mjs";
 
 // Reduction happens either in Node or in the C++ runner, and the choice is made
 // here, once: everything downstream — this file's own `eval`, and every build
@@ -29,6 +29,7 @@ export {
 } from "./module/link.mjs";
 export { to_file, of_file, is_plausible_file_name } from "./format/file.mjs";
 export { evaluator, formatters, m as marshal } from "./format/formats.mjs";
+export { dagz_to_dag, dagz_of_dag };
 // The cache's addressing scheme, for a build tool keeping its own store.
 export { fingerprint } from "./module/fingerprint.mjs";
 export { store as cache_store } from "./module/cache.mjs";
@@ -53,6 +54,9 @@ Commands:
   interface [file]        List what a module exports and what it needs.
   dagz [file]             The DAG a dagz file (a compressed DAG) denotes,
                           unreduced, named main.
+  compress [file]         The dagz file of the value a DAG ends on, as
+                          'extract' writes it, sharing what the DAG shares.
+                          Names are dropped.
 
 Options:
   --prefix <p>            Namespace prefix for 'qualify', e.g. 'Bool.'
@@ -83,7 +87,7 @@ interface Options {
   smallest: boolean;
 }
 
-const COMMANDS = ['link', 'canonicalize', 'qualify', 'extract', 'eval', 'interface', 'dagz'];
+const COMMANDS = ['link', 'canonicalize', 'qualify', 'extract', 'eval', 'interface', 'dagz', 'compress'];
 
 function parse_args(argv: string[]): { command: string, files: string[], options: Options } {
   const command = argv[0];
@@ -183,6 +187,9 @@ function run(command: string, files: string[], options: Options): Uint8Array {
       const file = files.length ? files[0] : '-';
       return utf8(dagz_to_dag(new Uint8Array(readFileSync(file === '-' ? 0 : file))));
     }
+
+    case 'compress':
+      return dagz_of_dag(read_input(files));
 
     default:
       return raise(`unrecognized command ${command}`);

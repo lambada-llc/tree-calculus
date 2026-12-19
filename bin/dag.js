@@ -27,6 +27,8 @@ __export(main_dag_exports, {
   LEAF: () => LEAF2,
   box: () => box,
   cache_store: () => store,
+  dagz_of_dag: () => of_dag,
+  dagz_to_dag: () => to_dag,
   environment: () => environment3,
   evaluator: () => lazy_stacks_default,
   fingerprint: () => fingerprint,
@@ -670,6 +672,57 @@ var Model = class {
     return r;
   }
 };
+var Encoder = class {
+  constructor() {
+    this.low = 0;
+    this.range = 4294967295;
+    this.cache = 0;
+    this.pending = 1;
+    this.out = [];
+  }
+  code(bit, p) {
+    const bound2 = Math.floor(this.range * p / 65536);
+    if (bit)
+      this.range = bound2;
+    else {
+      this.low += bound2;
+      this.range -= bound2;
+    }
+    while (this.range < 16777216) {
+      this.range = this.range * 256;
+      this.shift();
+    }
+    return bit;
+  }
+  shift() {
+    if (this.low < 4278190080 || this.low >= 4294967296) {
+      const carry = this.low >= 4294967296 ? 1 : 0;
+      let t = this.cache;
+      do {
+        this.out.push(t + carry & 255);
+        t = 255;
+      } while (--this.pending);
+      this.cache = Math.floor(this.low / 16777216) & 255;
+    }
+    this.pending++;
+    this.low = this.low % 16777216 * 256;
+  }
+  finish() {
+    for (let s = 32; s >= 0; s--) {
+      const m2 = 2 ** s, v = Math.ceil(this.low / m2) * m2;
+      if (v < this.low + this.range) {
+        this.low = v;
+        break;
+      }
+    }
+    for (let i = 0; i < 5; i++)
+      this.shift();
+    let n = this.out.length;
+    while (n > 1 && this.out[n - 1] === 0)
+      n--;
+    return new Uint8Array(this.out.slice(1, n));
+  }
+};
 var Decoder = class {
   constructor(bytes) {
     this.bytes = bytes;
@@ -778,9 +831,31 @@ function walk(code, known) {
   }
   return { nodes, root: result };
 }
+function encode(dag) {
+  const encoder = new Encoder();
+  walk((bit, p) => encoder.code(bit, p), dag);
+  return encoder.finish();
+}
 function decode(bytes) {
   const decoder = new Decoder(bytes);
   return walk((bit, p) => decoder.code(bit, p), null);
+}
+function of_dag(text) {
+  const ids = /* @__PURE__ */ new Map([["\u25B3", 0]]);
+  const nodes = [[0, 0]];
+  const id = (word) => ids.get(word) ?? raise(`dagz: ${word} is used before it is defined`);
+  let root = null;
+  for (const line of text.split("\n")) {
+    const w = line.trim().split(/\s+/).filter(Boolean);
+    if (w.length === 3) {
+      nodes.push([id(w[1]), id(w[2])]);
+      ids.set(w[0], nodes.length - 1);
+    } else if (w.length === 2)
+      ids.set(w[0], id(w[1]));
+    else if (w.length === 1)
+      root = id(w[0]);
+  }
+  return encode({ nodes, root: root ?? raise("dagz: the DAG does not end on a value") });
 }
 function build(bytes, leaf, apply) {
   const { nodes, root } = decode(bytes);
@@ -2002,6 +2077,9 @@ Commands:
   interface [file]        List what a module exports and what it needs.
   dagz [file]             The DAG a dagz file (a compressed DAG) denotes,
                           unreduced, named main.
+  compress [file]         The dagz file of the value a DAG ends on, as
+                          'extract' writes it, sharing what the DAG shares.
+                          Names are dropped.
 
 Options:
   --prefix <p>            Namespace prefix for 'qualify', e.g. 'Bool.'
@@ -2021,7 +2099,7 @@ Options:
                           built through.
 
 A file argument of '-', or no file at all, reads stdin.`;
-var COMMANDS = ["link", "canonicalize", "qualify", "extract", "eval", "interface", "dagz"];
+var COMMANDS = ["link", "canonicalize", "qualify", "extract", "eval", "interface", "dagz", "compress"];
 function parse_args(argv) {
   const command = argv[0];
   if (!COMMANDS.includes(command))
@@ -2110,6 +2188,8 @@ function run(command, files, options) {
       const file = files.length ? files[0] : "-";
       return utf8(to_dag(new Uint8Array((0, import_fs3.readFileSync)(file === "-" ? 0 : file))));
     }
+    case "compress":
+      return of_dag(read_input(files));
     default:
       return raise(`unrecognized command ${command}`);
   }
@@ -2144,6 +2224,8 @@ ${USAGE}`);
   LEAF,
   box,
   cache_store,
+  dagz_of_dag,
+  dagz_to_dag,
   environment,
   evaluator,
   fingerprint,

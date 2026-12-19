@@ -455,6 +455,26 @@ export function decode(bytes: Uint8Array): Dag {
   return walk((bit, p) => decoder.code(bit, p), null);
 }
 
+/**
+ * The file of the value a DAG ends on, sharing exactly what its text shares:
+ * each three-word line is one node, a two-word line names one, and the last
+ * one-word line is the value. Names are not kept. Everything must be defined
+ * before it is used, which is how `extract` writes a DAG.
+ */
+export function of_dag(text: string): Uint8Array {
+  const ids = new Map<string, number>([['△', 0]]);
+  const nodes: [number, number][] = [[0, 0]];
+  const id = (word: string) => ids.get(word) ?? raise(`dagz: ${word} is used before it is defined`);
+  let root: number | null = null;
+  for (const line of text.split('\n')) {
+    const w = line.trim().split(/\s+/).filter(Boolean);
+    if (w.length === 3) { nodes.push([id(w[1]), id(w[2])]); ids.set(w[0], nodes.length - 1); }
+    else if (w.length === 2) ids.set(w[0], id(w[1]));
+    else if (w.length === 1) root = id(w[0]);
+  }
+  return encode({ nodes, root: root ?? raise('dagz: the DAG does not end on a value') });
+}
+
 /** Builds a file's tree bottom up: `apply` for each application, `leaf` for △. */
 function build<T>(bytes: Uint8Array, leaf: T, apply: (a: T, b: T) => T): T {
   const { nodes, root } = decode(bytes);
