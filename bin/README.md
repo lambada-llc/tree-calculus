@@ -85,6 +85,7 @@ A file argument of `-`, or no file at all, reads stdin; results go to stdout.
 | `--matching <regex>` | `extract`'s symbols by pattern; `^Nat\.` is a module. |
 | `--except <regex>` | The same, by what they are not. |
 | `--format <f>` | Output format for `eval`, as for `main.js`. Defaults to `term`. |
+| `--smallest` | `extract` ships each definition as written or as evaluated, whichever leaves the whole smaller: most values unfold sharing their source keeps, but one computed while it is built is only what was computed. Needs `TREE_CALCULUS_RUNNER=eager`; the evaluated module is cached by content, as any the runtime loads. |
 | `--as-written` | `canonicalize` and `extract` share a node only with one written the same way, so nodes built through different names stay apart, each attributed to the name it was built through. |
 
 ## Examples
@@ -112,6 +113,9 @@ $ ./dag.js extract --matching '^(Bool|Nat)\.' bundle.dag > booleans-and-naturals
 # Naming what stays is how one drops something: nothing is built from a test,
 # so keeping every other symbol leaves them and their data behind.
 $ ./dag.js extract --except '^:test\.' bundle.dag > library.dag
+
+# The same symbol, each definition as written or as its value, whichever is smaller.
+$ TREE_CALCULUS_RUNNER=eager ./dag.js extract --smallest --symbol Bool.not linked.dag > not.dag
 
 # What does a module need from elsewhere?
 $ ./dag.js interface .nat.dag | grep '^import'

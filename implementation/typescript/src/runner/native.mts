@@ -410,6 +410,17 @@ function environment<TTree>(
 }
 
 /**
+ * `text` with every binding in normal form, each name still bound: what
+ * loading it leaves, which `loadable` keeps by the text's content. So a module
+ * already evaluated, by a build that read it or by an earlier run of this, is
+ * not evaluated again.
+ */
+function evaluated(text: string): string {
+  if (!eager()) raise('evaluating a whole module needs TREE_CALCULUS_RUNNER=eager');
+  return ask(loadable(text, 'module.dag')(), 'dump').toString('utf8');
+}
+
+/**
  * The native implementations, or null to stay in Node.
  *
  * Opt in with TREE_CALCULUS_RUNNER=1, or =eager for the faster evaluator that
@@ -418,5 +429,5 @@ function environment<TTree>(
  * into one that needs a C++ compiler and POSIX FIFOs.
  */
 export const native = native_chosen()
-  ? { transformer, environment }
+  ? { transformer, environment, evaluated }
   : null;

@@ -191,6 +191,24 @@ function test_extract() {
     'as written, nodes built through different names stay apart');
 }
 
+// --- Extracting values where they are smaller ---
+
+function test_extract_values() {
+  // `r` applies K to a tree it then drops: as written it is that tree and
+  // more, as a value the leaf. `keep` is the tree, which evaluated unfolds.
+  const module = DagModule.parse('1 △ △\n2 △ 1\n3 2 2\n4 3 3\nk 1\nkeep 4\n5 k △\nr 5 4\n');
+  // Each extract with every binding in normal form, as an evaluator writes it.
+  const evaluated: { [root: string]: string } = {
+    r: ':0 △ △\nk :0\nr △\nr\n',
+    keep: ':0 △ △\n:1 △ :0\n:2 :1 :1\n:3 △ :2\n:4 :1 :2\n:5 :3 :4\nkeep :5\nkeep\n',
+  };
+  const evaluate = (text: string) => evaluated[text.trim().split('\n').pop()!];
+  assert_equal('r △\n△\n', module.extract(['r'], { smallest: evaluate }).toString(),
+    'a definition whose value is smaller goes out as that value');
+  assert_equal(module.extract(['keep']).toString(), module.extract(['keep'], { smallest: evaluate }).toString(),
+    'where no value is smaller, the extract is what it is without values');
+}
+
 // --- Canonicalizing ---
 
 function assert_same_value(expected: string, actual: string, symbol: string, test_case: string) {
@@ -513,6 +531,7 @@ export function test() {
   test_conventions();
   test_qualify();
   test_extract();
+  test_extract_values();
   test_partition();
   test_canonicalize();
   test_interface();

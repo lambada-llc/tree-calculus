@@ -18,6 +18,7 @@ import { to_dag as dagz_to_dag } from "./format/dagz.mjs";
 // ./runner/native.mts for what opts in and why it is not the default.
 export const environment = native?.environment ?? environment_js;
 export const transformer = native?.transformer ?? transformer_js;
+const evaluated = native?.evaluated ?? ((_: string): string => raise('--smallest needs TREE_CALCULUS_RUNNER=eager'));
 
 // Library exports — the pieces a language's own build tool needs in order to
 // drive this in process rather than through the command line.
@@ -62,6 +63,9 @@ Options:
   --except <regex>        The same, by what they are not.
   --format <f>            Output format for 'eval': ${Object.keys(formatters).join(', ')}.
                           Defaults to term.
+  --smallest              'extract' ships each definition as written or as
+                          evaluated, whichever leaves the whole smaller. Needs
+                          TREE_CALCULUS_RUNNER=eager.
   --as-written            'canonicalize' and 'extract' share a node only with one
                           written the same way, so nodes built through different
                           names stay apart, each attributed to the name it was
@@ -76,6 +80,7 @@ interface Options {
   except?: string;
   format: string;
   as_written: boolean;
+  smallest: boolean;
 }
 
 const COMMANDS = ['link', 'canonicalize', 'qualify', 'extract', 'eval', 'interface', 'dagz'];
@@ -85,7 +90,7 @@ function parse_args(argv: string[]): { command: string, files: string[], options
   if (!COMMANDS.includes(command)) raise(`expected one of ${COMMANDS.join(', ')}, got ${command}`);
 
   const files: string[] = [];
-  const options: Options = { symbols: [], format: 'term', as_written: false };
+  const options: Options = { symbols: [], format: 'term', as_written: false, smallest: false };
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i];
     const value = () => i + 1 < argv.length ? argv[++i] : raise(`${arg} needs a value`);
@@ -95,6 +100,7 @@ function parse_args(argv: string[]): { command: string, files: string[], options
     else if (arg === '--except') options.except = value();
     else if (arg === '--format') options.format = value();
     else if (arg === '--as-written') options.as_written = true;
+    else if (arg === '--smallest') options.smallest = true;
     else if (arg.startsWith('--')) raise(`unrecognized option ${arg}`);
     else files.push(arg);
   }
@@ -112,6 +118,23 @@ function last_symbol(text: string): string {
     if (words.length) last = words[0];
   }
   return last ?? raise('module is empty; nothing to evaluate');
+}
+
+/** The symbols --symbol, --matching and --except name, of those `module` defines. */
+function selected(module: DagModule, options: Options): string[] {
+  // Only named definitions; an id is reachable through the lines using it.
+  const named = () => [...new Set(module.lines
+    .filter(line => line.length > 1 && is_symbol_name(line[0].symbol))
+    .map(line => line[0].symbol))];
+  const by_pattern = (pattern: string | undefined, wanted: boolean) =>
+    pattern === undefined ? [] :
+      named().filter(name => new RegExp(pattern).test(name) === wanted);
+  const symbols = [...new Set([
+    ...options.symbols,
+    ...by_pattern(options.matching, true),
+    ...by_pattern(options.except, false),
+  ])];
+  return symbols.length ? symbols : raise('needs --symbol, --matching or --except');
 }
 
 function run(command: string, files: string[], options: Options): Uint8Array {
@@ -135,20 +158,8 @@ function run(command: string, files: string[], options: Options): Uint8Array {
 
     case 'extract': {
       const module = DagModule.parse(read_input(files));
-      // Only named definitions; an id is reachable through the lines using it.
-      const named = () => [...new Set(module.lines
-        .filter(line => line.length > 1 && is_symbol_name(line[0].symbol))
-        .map(line => line[0].symbol))];
-      const by_pattern = (pattern: string | undefined, wanted: boolean) =>
-        pattern === undefined ? [] :
-          named().filter(name => new RegExp(pattern).test(name) === wanted);
-      const symbols = [...new Set([
-        ...options.symbols,
-        ...by_pattern(options.matching, true),
-        ...by_pattern(options.except, false),
-      ])];
-      if (!symbols.length) raise('extract needs --symbol, --matching or --except');
-      return utf8(module.extract(symbols, { as_written: options.as_written }).toString());
+      const smallest = options.smallest ? evaluated : undefined;
+      return utf8(module.extract(selected(module, options), { as_written: options.as_written, smallest }).toString());
     }
 
     case 'eval': {
