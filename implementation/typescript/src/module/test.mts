@@ -207,6 +207,12 @@ function test_extract_values() {
     'a definition whose value is smaller goes out as that value');
   assert_equal(module.extract(['keep']).toString(), module.extract(['keep'], { smallest: evaluate }).toString(),
     'where no value is smaller, the extract is what it is without values');
+  // `a` and `b` are both built from `h`. Either one as a value still ships `h`
+  // for the other and only adds nodes; both as values leave `h` out.
+  const shared = DagModule.parse('1 △ △\n2 △ 1\n3 2 2\n4 3 3\n5 4 4\n6 5 5\nh 6\n7 h △\na 7\n8 h 1\nb 8\n');
+  const both = ':0 △ △\n:1 △ :0\n:2 :1 :1\n:3 :2 :2\n:4 :3 :3\n:5 :4 :4\nh :5\n:6 :0 :0\n:7 :6 :0\na :7\n:8 :0 :6\n:9 :8 :0\nb :9\n';
+  assert_equal('1 △ △\n2 1 1\n3 2 1\na 3\n4 1 2\n5 4 1\nb 5\n', shared.extract(['a', 'b'], { smallest: () => both }).toString(),
+    'definitions built from one thing switch together when only together they drop it');
 }
 
 // --- Canonicalizing ---

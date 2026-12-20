@@ -321,8 +321,23 @@ export class DagModule {
       if (pick === null) break;
       flip(pick);
     }
-
-    return as_value;
+    // What several definitions are built from is dropped only once all of them
+    // are values, which no single switch gets to. So also: every name worth
+    // trying as its value, then any one switched back while that makes the
+    // whole smaller.
+    const none = new Set(as_value), from_none = size();
+    as_value.clear();
+    for (const name of switchable) as_value.add(name);
+    let from_all = size();
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const name of switchable) {
+        flip(name);
+        const now = size(undefined, from_all);
+        if (now < from_all) { from_all = now; changed = true; } else flip(name);
+      }
+    }
+    return from_all < from_none ? as_value : none;
   }
 
   /**
