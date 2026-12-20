@@ -2023,7 +2023,10 @@ public:
           // A K-absorber u' answers apply(u', b) without looking at b, so that
           // step is skipped. apply(y, b) is still reduced, as rule (2) says:
           // peek.hpp's S K peek drops it, and with it a reduction that might
-          // not terminate, which a runner must not paper over.
+          // not terminate, which a runner must not paper over — except where
+          // it is the K's own argument dropped by u' = △△ and y is a leaf or
+          // a stem, so that apply(y, b) only builds a node: S K △ b, the
+          // identity, is then b in one step.
           const uint64_t xn = node_word(arena, left(un));
           if (EAGER_LIKELY(right(xn) && left(xn) == 1)) { // u' = △△x₂: apply(x₂, apply(y, b))
             // top[-1] is at least the DONE frame; an APPLY_TO frame's second word is 0.
@@ -2038,6 +2041,7 @@ public:
           } else if (left(un) == 1) {                    // u' = △:  △b(y b)
             push(top, limit, Frame(FORK_WITH, Tree(b)));
           } else if (!right(xn) && left(xn) == 1) {      // u' = △△: b
+            if (y == 1 || !right(node_word(arena, y))) { result = Tree(b); goto dispatch; }
             push(top, limit, Frame(RETURN, Tree(b)));
           } else {
             push(top, limit, Frame(COMPUTE_AND_APPLY, left(un), Tree(b)));
