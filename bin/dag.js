@@ -1179,7 +1179,24 @@ var DagModule = class _DagModule {
         break;
       flip(pick);
     }
-    return as_value;
+    const none = new Set(as_value), from_none = size();
+    as_value.clear();
+    for (const name of switchable)
+      as_value.add(name);
+    let from_all = size();
+    for (let changed = true; changed; ) {
+      changed = false;
+      for (const name of switchable) {
+        flip(name);
+        const now = size(void 0, from_all);
+        if (now < from_all) {
+          from_all = now;
+          changed = true;
+        } else
+          flip(name);
+      }
+    }
+    return from_all < from_none ? as_value : none;
   }
   /**
    * Give every shadowed definition a name of its own.
