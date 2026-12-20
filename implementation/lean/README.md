@@ -27,6 +27,8 @@ order can produce a different value either).
 | [`TreeCalculus/Runtime.lean`](TreeCalculus/Runtime.lean) | `RStep J`: `step` with a memo (any policy) and jets `J`; `runtime_sound` |
 | [`TreeCalculus/Symbolic.lean`](TreeCalculus/Symbolic.lean) | `sstep`: `step` on values with variables; `sstep_next` |
 | [`TreeCalculus/Check.lean`](TreeCalculus/Check.lean) | `checkRun`, `checkDropThrough`: kernel-decided, sound for every argument; `DropJet.reaches` |
+| [`TreeCalculus/Residual.lean`](TreeCalculus/Residual.lean) | Residual programs: what is left of a symbolic run once it stops at a variable (return, branch on a variable's shape, bind an application it cannot run, or keep a state). `Valid s p` says `p` was obtained from `s` by those moves alone; `Valid.sound`: then `p` computes exactly what `s` does, at every valuation |
+| [`TreeCalculus/Knot.lean`](TreeCalculus/Knot.lean) | Recursion through a residual. `agree`: two trees that both unfold to the same residual of a functional's body, with the recursive call opaque, return the same results; partial recursive calls are made atomically, so the trees may evaluate those differently. `knot_agree`: the knot `△ (△ D) (△ △ D)`, which applies `D` to its argument and then to `D` itself, agrees with any `T` that unfolds to a residual (as `fix f` does) whenever `D` computes that residual |
 
 `Eval.sn` is proven without any axioms (`#print axioms Eval.sn` reports none —
 not even `propext` or choice). So are `run_iff_apply` and `runtime_sound`; the
